@@ -91,10 +91,11 @@ async function main() {
     });
     research.append('configuration',{symbols:args.symbols,series,market_session:marketSession,input_contract:'closed_minute_v1',derived_intervals:['5m','1d']});
     const {getDefinition}=require('./pinets_runtime');
-    research.append('definition',{models:[...definitions.map(d=>getDefinition(({ts:'trend',ss:'smart'})[d.key]||d.key)),getDefinition('opening_position'),getDefinition('st_consistency')],
+    research.append('definition',{models:[...definitions.map(d=>getDefinition(({ts:'trend',ss:'smart'})[d.key]||d.key)),getDefinition('opening_position'),getDefinition('st_consistency'),getDefinition('premarket_position')],
       registry:JSON.parse(fs.readFileSync(path.join(__dirname,'pine_strategies.json'),'utf8')),
       dependency_lock:fs.readFileSync(path.join(__dirname,'..','package-lock.json'),'utf8'),
       scoring_source:fs.readFileSync(path.join(__dirname,'rhythm_score.js'),'utf8'),
+      premarket_scoring_source:fs.readFileSync(path.join(__dirname,'premarket_position.js'),'utf8'),
       perception_source:fs.readFileSync(path.join(__dirname,'market_rhythm.js'),'utf8')});
     }catch(error){console.error('[research-archive] 版本记录失败:',error.message);}
   }

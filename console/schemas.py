@@ -64,10 +64,10 @@ class LimitStopOrderRequest(BaseModel):
     max_position_pct: float = 0
     force: bool = False
     market_direction_mode: Literal["st", "manual", "candidate"] = "st"
-    manual_stop_mode: Literal["atr_1", "atr_2", "vwap_sigma"] = "atr_1"
+    manual_stop_mode: Literal["atr_1", "atr_2", "vwap_sigma"] = "atr_2"
     candidate_ranking: Literal["trend"] = "trend"
     candidate_view: Literal["mixed", "long", "short"] = "mixed"
-    candidate_sort: Literal["position", "st_consistency", "dc_breakout"] = "position"
+    candidate_sort: Literal["position", "st_consistency", "dc_breakout", "premarket_position"] = "position"
     vwap_limit_level: Literal["vwap", "upper", "lower"] = "vwap"
     range_direction_confirmed: bool = False
     entry_mode: Literal["default", "rhythm_atr", "rhythm_sigma"] = "default"

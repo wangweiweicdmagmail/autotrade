@@ -43,7 +43,7 @@ def test_20_dollar_manual_orders_recompute_quantity_and_record_the_budget(manual
     assert plan['qty']<=int(20/abs(reference-plan['stop_px']))
 
 
-@pytest.mark.parametrize('value',[0,-1,501,float('nan'),float('inf')])
+@pytest.mark.parametrize('value',[0,-1,801,float('nan'),float('inf')])
 def test_invalid_manual_budget_is_rejected_before_broker_submission(manual_market,value):
     c=manual_market
     req=LimitStopOrderRequest(symbol='NASDAQ:NVDA',limit_type='market',risk_usd=value,limit_px=100,stop_px=98)
@@ -60,10 +60,10 @@ def test_strategy_start_uses_lower_budget_and_does_not_edit_existing_settings(co
     assert run(console_app.automatic.api_auto_start(req,preview=preview))['ok']
     assert calls[0][2]=={'initial_risk_usd':20,'direction':1}
     import config
-    assert config.RISK_PER_TRADE_USD==500
+    assert config.RISK_PER_TRADE_USD==800
 
 
-@pytest.mark.parametrize('value',[0,-1,501,float('nan'),float('inf'),True])
+@pytest.mark.parametrize('value',[0,-1,801,float('nan'),float('inf'),True])
 def test_invalid_strategy_budget_never_starts(console_app,monkeypatch,value):
     start=Mock();monkeypatch.setattr(console_app.auto_service,'start',start)
     req=AutoStartRequest(symbols=['NASDAQ:NVDA'],params={'initial_risk_usd':value})

@@ -5,11 +5,16 @@ const path = require('node:path');
 const { loadPineModels, outputFromPeriod } = require('./pine_models');
 
 const versions = {
+  premarket_position: '1.0',
   e9: '13.0', e9pb: '1.1', e20: '1.1', e7v2: '3.1', golden: '1.1', trend: '28.0', fvg: '7.0',
   smart: '1.0', attack: '18.1', vwap_pullback: '1.3', opening_position: '2.0', st_consistency: '1.0', dc_breakout: '2.0',
 };
-const sourceFiles = { dc_breakout: 'dc-breakout-count-1m.pine', st_consistency: 'st-direction-count-1m.pine', e9pb: 'ema9-pullback-2atr.pine', opening_position: 'opening-range-position.pine', golden: 'large-candle-retracement.pine', vwap_pullback: 'vwap-outer-pullback-1m.pine' };
+const sourceFiles = { premarket_position: 'premarket-range-position.pine', dc_breakout: 'dc-breakout-count-1m.pine', st_consistency: 'st-direction-count-1m.pine', e9pb: 'ema9-pullback-2atr.pine', opening_position: 'opening-range-position.pine', golden: 'large-candle-retracement.pine', vwap_pullback: 'vwap-outer-pullback-1m.pine' };
 const supplementalPlots = {
+  premarket_position: {position:'Premarket_Position',high:'Premarket_High',low:'Premarket_Low',midpoint:'Premarket_Midpoint',
+    width:'Premarket_Width',bars:'Premarket_Bars',start:'Premarket_Start',end:'Premarket_End',history_ready:'Premarket_History_Ready',
+    status:'Premarket_Status',ready:'Range_Ready',direction:'Position_Direction',entry_signal:'Entry_Signal',execution_direction:'Direction',
+    entry_price:'Entry_Price',long_stop:'Long_Stop',short_stop:'Short_Stop',atr:'ATR'},
   dc_breakout: {ready:'DC_Ready',direction:'DC_Direction',up_count:'DC_Up_Count',down_count:'DC_Down_Count',
     upper:'DC_Upper',lower:'DC_Lower',midpoint:'DC_Midpoint',position:'DC_Close_Position',up_run:'DC_Up_Run',down_run:'DC_Down_Run',
     last_up:'DC_Last_Up',last_down:'DC_Last_Down',first_up:'DC_First_Up',first_down:'DC_First_Down',
@@ -46,7 +51,7 @@ function getDefinition(id) {
   const plots = model?.plots ?? supplementalPlots[key];
   if (!plots || !Object.hasOwn(versions, key)) throw new Error(`未登记的本地指标: ${id}`);
   return {
-    key, version: versions[key], model: model ?? (['opening_position','st_consistency','dc_breakout'].includes(key)?{interval_seconds:60}:undefined), plots,
+    key, version: versions[key], model: model ?? (['opening_position','st_consistency','dc_breakout','premarket_position'].includes(key)?{interval_seconds:60}:undefined), plots,
     source: fs.readFileSync(path.join(__dirname, '..', 'indicators', sourceFiles[key] ?? `pinets/${key}.pine`), 'utf8'),
   };
 }

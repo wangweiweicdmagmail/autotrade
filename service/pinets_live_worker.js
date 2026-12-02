@@ -27,7 +27,12 @@ parentPort.on('message', async ({ dataset, history, advance, definitionOverrides
       // Opening-range state resets every day. Keep the other models' full warm-up,
       // but avoid replaying 4000 prior-session bars for this independent observer.
       const cutoff=key==='opening_position'?stockSession(dataset.bars.at(-1).time,'regular').opening:null;
-      const input=cutoff==null?dataset:{...dataset,bars:dataset.bars.filter(b=>b.time>=cutoff)};
+      let input=cutoff==null?dataset:{...dataset,bars:dataset.bars.filter(b=>b.time>=cutoff)};
+      if(key==='premarket_position'){
+        const start=stockSession(dataset.bars.at(-1).time,'regular').opening-330*60;
+        const first=dataset.bars.findIndex(b=>b.time>=start);
+        if(first>0)input={...dataset,bars:dataset.bars.slice(first-1)}; // Keep a real coverage anchor.
+      }
       if(!input.bars.length)continue;
       let rows;
       if (key === 'e7v2') {

@@ -1,6 +1,7 @@
 """Accept complete minute snapshots for both display and admission. No broker access."""
 
 import json
+from .premarket_ranking import validate_premarket
 import math
 from pathlib import Path
 import threading
@@ -64,7 +65,7 @@ _RANKING_REFERENCES = frozenset(('CAPITALCOM:NAS100','CAPITALCOM:SPX500','BLACKB
 
 
 def _cohort_reason(frame):
-    """Validate source-backed exclusions and the identical cohort for all sorts."""
+    """Validate the common source cohort and explicit premarket-reference exclusions."""
     cohort = frame.get('ranking_cohort')
     if cohort is None:  # Verified historical caches keep their original contract.
         return ''
@@ -94,16 +95,20 @@ def _cohort_reason(frame):
         return '三个排行榜的有效股票池不一致'
     for variant in [frame, *(frame.get('sortings') or {}).values()]:
         scoring = variant.get('scoring') or {}
+        current_eligible = eligible
+        if scoring.get('model') == 'premarket_midpoint_position_1m_v1':
+            unavailable = validate_premarket(frame, variant)
+            current_eligible = [s for s in eligible if s not in unavailable]
         pending = scoring.get('pending')
-        if (scoring.get('eligible') != len(eligible) or not isinstance(pending,list)
-                or scoring.get('ready') != len(eligible)-len(pending)
-                or any(not isinstance(r,dict) or r.get('symbol') not in eligible for r in pending)
+        if (scoring.get('eligible') != len(current_eligible) or not isinstance(pending,list)
+                or scoring.get('ready') != len(current_eligible)-len(pending)
+                or any(not isinstance(r,dict) or r.get('symbol') not in current_eligible for r in pending)
                 or len({r['symbol'] for r in pending}) != len(pending)):
             return '有效股票池评分尚未齐备'
         members = [r.get('symbol') for r in variant.get('ranks',[])]
         members += [r.get('symbol') for rows in (variant.get('rankings') or {}).values() for r in rows]
         members += [s for positions in (variant.get('rank_positions') or {}).values() for s in positions]
-        if any(s not in eligible for s in members):
+        if any(s not in current_eligible for s in members):
             return '缺数股票不得进入排行榜'
     return ''
 
@@ -153,7 +158,7 @@ def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None
         score=variant.get('scoring') or {}
         if score.get('pending'):
             names=', '.join(str(r.get('symbol','未知')) for r in score['pending'][:4])
-            label='ST同向计数' if key=='st_consistency' else 'DC持续突破'
+            label={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点'}[key]
             return f"{label} {score.get('ready',0)}/{score.get('eligible',0)}，等待 {names}"
     return ''
 
@@ -223,13 +228,18 @@ def _validate(frame):
 
     variants=frame.get('sortings')
     if variants is not None:
-        if not isinstance(variants,dict) or not variants or not set(variants)<={'st_consistency','dc_breakout'}:
+        if not isinstance(variants,dict) or not variants or not set(variants)<={'st_consistency','dc_breakout','premarket_position'}:
             raise ValueError('候选排序算法声明无效')
         at=datetime.fromtimestamp(frame['as_of']-60,ZoneInfo('America/New_York'))
         opening=int(at.replace(hour=9,minute=30,second=0,microsecond=0).timestamp())
         for key, variant in variants.items():
             if not isinstance(variant,dict):raise ValueError('候选排序结构无效')
             score=variant.get('scoring') or {}
+            if key=='premarket_position':
+                validate_premarket(frame,variant)
+                child={**frame,**variant};child.pop('sortings',None)
+                _validate(child)
+                continue
             common=(type(score.get('version')) is int and score['version'] in ((1,) if key=='st_consistency' else (1,2,3)) and score.get('interval_seconds')==60
                 and score.get('stock_session') in ('regular','extended')
                 and score.get('stock_session')==(frame.get('scoring') or {}).get('stock_session')
@@ -389,7 +399,7 @@ class MarketRhythmReader:
                 previous = self._accepted or self._display_cache or {}
                 missing_algorithms = set(previous.get('sortings') or {}) - set(frame.get('sortings') or {})
                 if not reason and missing_algorithms:
-                    labels={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破'}
+                    labels={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点'}
                     reason='等待'+ '、'.join(labels[k] for k in sorted(missing_algorithms))+'同分钟完整批次，保留上一批'
                 # Adding the observer is a schema upgrade, not a same-minute rank revision.
                 # Upgrade once at the same cutoff only when the old position board and

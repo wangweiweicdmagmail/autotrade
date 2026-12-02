@@ -77,14 +77,12 @@ WATCHLIST: List[str] = [
     "NASDAQ:META",
     "AMEX:XLV",
     "NASDAQ:WMT",
-    "NASDAQ:APP",
     "NASDAQ:SNDK",
     "NYSE:UNH",
     "NASDAQ:HOOD",
     "NASDAQ:NFLX",
     "NYSE:BABA",
     "AMEX:XLP",
-    "NASDAQ:MRNA",
     "NASDAQ:CRWV",
     "NASDAQ:SMCI",
     "NASDAQ:ADBE",
@@ -160,8 +158,8 @@ EXECUTION_ENABLED = _os.environ.get("EXECUTION_ENABLED", "0") == "1"
 # RISK_PER_TRADE_PCT 仅保留供旧 RiskGate.size_position 调用兼容。
 RISK_PER_TRADE_PCT = 0.001        # 0.1% 账户净值
 OPENING_15M_ENTRY_ENABLED = True   # 允许09:30–09:45按原行情／策略／风控条件新开仓
-RISK_PER_TRADE_USD = 500.0        # 新订单计划风险预算；已有订单与运行实例不重设
-MANUAL_STOP_ATR_MULT = 1.0        # 普通手动ATR止损倍数，且至少在当前5分钟K线外
+RISK_PER_TRADE_USD = 800.0        # 新订单计划风险预算；已有订单与运行实例不重设
+MANUAL_STOP_ATR_MULT = 2.0        # 普通手动ATR止损默认倍数，且至少在当前5分钟K线外
 RISK_MAX_SYMBOL_POSITION_PCT = 140.0  # 保留兼容标识：单笔名义仓位上限，同股累计不设比例上限
 RISK_MAX_ORDER_QTY = 100000       # 单笔最大股数硬顶（仅极端兜底，不再干扰以损定量）
 RISK_MAX_OPEN_POSITIONS = 0       # 最大同时持仓数；0 = 不限制（2026-10-22 用户要求取消三笔上限）
@@ -170,8 +168,8 @@ RISK_SINGLE_DIRECTION_ONLY = False  # 2026-11-30用户取消禁止多空并存�
 # 总风险敞口预算：全部开放 lot 的剩余风险（PENDING 全额计划风险 /
 # 已成交按「当前止损到成本的不利距离」，保本后归 0）合计超过该预算即拦截新开仓；
 # 0 = 不限制
-RISK_MAX_TOTAL_RISK_USD = float(_os.environ.get("RISK_MAX_TOTAL_RISK_USD", "1200"))
-RISK_MAX_DIRECTION_RISK_USD = RISK_MAX_TOTAL_RISK_USD  # 单向交易共用1200总预算，不保留旧1100子限额
+RISK_MAX_TOTAL_RISK_USD = float(_os.environ.get("RISK_MAX_TOTAL_RISK_USD", "3000"))
+RISK_MAX_DIRECTION_RISK_USD = float(_os.environ.get("RISK_MAX_DIRECTION_RISK_USD", "2000"))
 BETA_ABSOLUTE_ENTRY_FILTER_ENABLED = False  # 保留大盘状态观察口径；当前个股TD准入不依赖大盘过滤
 RISK_DAILY_LOSS_LIMIT_USD = 2000.0  # 当前FA组当日已实现净亏损达到此值，停止新开仓
 RISK_BLOCK_LOSING_ADDITIONS = True  # 同一股票汇总浮亏时禁止加仓

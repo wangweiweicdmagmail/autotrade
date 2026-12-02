@@ -149,14 +149,14 @@ test('trading window follows Eastern time, configured opening gate and session b
 
 test('manual 20 dollar selection changes sizing and the submitted budget, not system defaults',async()=>{
  const {ui,symbol,requests}=setup();productionAdmission(ui,symbol);
- ui.status.risk_per_trade_usd=500;ui.status.entry_risk_override_version=1;
- assert.equal(ui.calcSlot(ui.slots[0]).riskBudget,500);
+ ui.status.risk_per_trade_usd=800;ui.riskUsd=800;ui.status.entry_risk_override_version=1;
+ assert.equal(ui.calcSlot(ui.slots[0]).riskBudget,800);
  ui.setManualRisk(0,20);
  const row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.qty,10);assert.equal(row.risk,20);
  assert(ui.manualEntryChecks(row).every(c=>c.ok));
  await ui.placeOrder(row);
  assert.equal(requests[0].body.risk_usd,20);assert.equal(requests[0].body.qty,10);
- assert.equal(ui.status.risk_per_trade_usd,500);
+ assert.equal(ui.status.risk_per_trade_usd,800);
 });
 
 test('changed risk during confirmation, cleared risk and an old server cannot submit a default-sized order',async()=>{
@@ -278,6 +278,20 @@ test('manual entries take only candidate direction and can choose sigma without 
  await ui.placeOrder(row);assert.equal(requests[0].body.manual_stop_mode,'vwap_sigma');
  assert.equal(requests[0].body.market_direction_mode,'candidate');
  ui.entryCandidates.rows=[];assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
+});
+
+test('two-ATR manual cards price and submit both sides while preserving the outside-bar bound',async()=>{
+ for(const sign of [1,-1]){
+  const {ui,symbol,requests}=setup();productionAdmission(ui,symbol,sign,sign);
+  ui.status.manual_stop_modes=['atr_1','atr_2','vwap_sigma'];ui.slots[0].stopMode='atr_2';
+  const row=ui.calcSlot(ui.slots[0]);
+  assert(row.ready,row.blockReason);assert.equal(row.stopPx,sign===1?96:104);assert.equal(row.qty,125);
+  await ui.placeOrder(row);
+  assert.equal(requests.length,1);assert.equal(requests[0].body.manual_stop_mode,'atr_2');
+  assert.equal(requests[0].body.stop_px,row.stopPx);assert.equal(requests[0].body.qty,125);
+  Object.assign(ui.market[symbol].bar,{low:94,high:106});
+  assert.equal(ui.calcSlot(ui.slots[0]).stopPx,sign===1?93.99:106.01);
+ }
 });
 
 test('candidate reversal during confirmation cancels a manual order',async()=>{
@@ -711,11 +725,11 @@ test('a missing or mismatched manual scope cannot fall back to an unrestricted c
 });
 
 
-test('the one-ATR card waits for matching server support instead of submitting to an old server',async()=>{
+test('the two-ATR card waits for matching server support instead of submitting to an old server',async()=>{
  const {ui,symbol,requests}=setup();productionAdmission(ui,symbol);
- ui.status.manual_stop_modes=['atr_2','vwap_sigma'];
+ ui.slots[0].stopMode='atr_2';ui.status.manual_stop_modes=['atr_1','vwap_sigma'];
  const row=ui.calcSlot(ui.slots[0]);
- assert.equal(row.ready,false);assert.match(row.blockReason,/加载1×ATR/);
+ assert.equal(row.ready,false);assert.match(row.blockReason,/加载2×ATR/);
  await ui.placeOrder(row);assert.equal(requests.length,0);
 });
 

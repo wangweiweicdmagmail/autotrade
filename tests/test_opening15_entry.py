@@ -78,7 +78,7 @@ def test_runtime_reports_the_same_trial_setting_as_entry_admission(console_app):
  assert config.OPENING_15M_ENTRY_ENABLED is True
  status=run(console_app.snapshot.build_snapshot())['status']
  assert status['opening_15m_entry_enabled'] is True and status['entry_window_start']=='09:30'
- assert status['risk_per_trade_usd']==500 and status['max_total_risk_usd']==1200
+ assert status['risk_per_trade_usd']==800 and status['max_total_risk_usd']==3000
  assert status['daily_loss_limit_usd']==2000 and not status['daily_loss_halt_enabled']
 
 
@@ -109,8 +109,8 @@ def test_opening_manual_http_keeps_existing_direction_stop_and_risk(manual_marke
     assert run(c.app.trading.api_place_limit_stop(request))['ok']
     sent = c.place.await_args.kwargs
     assert sent['entry_order_type'] == ('MKT' if kind == 'market' else 'LMT')
-    assert sent['risk_usd'] == 500
-    assert 0 < sent['qty'] * abs(sent['limit_px'] - sent['stop_px']) <= 500
+    assert sent['risk_usd'] == 800
+    assert 0 < sent['qty'] * abs(sent['limit_px'] - sent['stop_px']) <= 800
     if mode == 'atr_1':
         assert sent['stop_px'] == (94.99 if side == 'long' else 105.01)
     else:

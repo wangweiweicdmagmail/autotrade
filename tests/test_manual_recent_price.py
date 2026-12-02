@@ -91,7 +91,7 @@ def test_manual_api_uses_minute_and_does_not_wait_for_quote(manual_market,monkey
     policy=sent['signal_snapshot'][CALIBRATION]
     assert policy['risk_distance']==pytest.approx(sent['risk_ref_px']-sent['stop_px'])
     assert sent['signal_snapshot']['manual_entry_reference']['source']=='minute_close'
-    assert sent['qty']*policy['risk_distance']<=500
+    assert sent['qty']*policy['risk_distance']<=800
 
 
 @pytest.mark.parametrize('side,cost,target',[('long',101,96),('short',99,104),('long',99,95),('short',101,105)])

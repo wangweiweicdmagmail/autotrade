@@ -3446,7 +3446,7 @@ createApp({
     },
 
     entryRiskSelection(value) {
-      const base=this.status?.risk_per_trade_usd||this.riskUsd||500;
+      const base=this.status?.risk_per_trade_usd||this.riskUsd||800;
       const requested=value==null?base:value;
       const valid=Number.isFinite(requested)&&requested>=1&&requested<=base;
       const supported=requested===base||this.status?.entry_risk_override_version===1;
@@ -3752,8 +3752,8 @@ createApp({
       };
       const riskSelection=this.entryRiskSelection(slot.riskBudget);
       if(!riskSelection.valid)return {...empty,blockReason:riskSelection.reason};
-      if(stopMode==='atr_1'&&this.status.candidate_entry_required&&!this.status.manual_stop_modes?.includes('atr_1'))
-        return {...empty,blockReason:'请重启控制台加载1×ATR手动止损'};
+      if(['atr_1','atr_2'].includes(stopMode)&&this.status.candidate_entry_required&&!this.status.manual_stop_modes?.includes(stopMode))
+        return {...empty,blockReason:'请重启控制台加载'+(stopMode==='atr_2'?2:1)+'×ATR手动止损'};
       if(stopMode==='vwap_sigma'&&!this.status.manual_stop_modes?.includes('vwap_sigma'))
         return {...empty,blockReason:'请重启控制台加载1σ手动止损'};
       if (slot.limitType === 'rhythm_market') {
@@ -3844,7 +3844,7 @@ createApp({
       const opening = this.openingManualStop(bar, side, now);
       let stopPx;
       if (slot.limitType === 'market') {
-        stopPx = this.marketStopOutsideBar(bar, side, atr, opening !== null, now);
+        stopPx = this.manualStopPrice(data, side, limitPx, stopMode, now, candidate?.sigma);
       } else if (opening) {
         stopPx = opening.price;
       } else if (slot.limitType === 'retest') {

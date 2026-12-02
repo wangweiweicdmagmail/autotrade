@@ -114,7 +114,7 @@ test('UI algorithm switches retain the snapshot ID, use only server ranks and re
  const short=rhythmDisplaySlots(next,f,[],'short','st_consistency');assert.deepEqual(short.order,['NASDAQ:BBB']);
  const legacy={...f};delete legacy.sortings;assert.equal(rhythmSortedFrame(legacy,'st_consistency'),null);
  assert.deepEqual(rhythmDisplaySlots(first,legacy,[],'mixed','st_consistency'),first);
- assert.match(MarketRhythm.template,/aria-label="趋势排序算法"/);assert.match(MarketRhythm.template,/ST同向/);
+ assert.match(MarketRhythm.template,/aria-label="趋势排序算法"/);assert(!MarketRhythm.computed.sortOptions().some(o=>o.value==='st_consistency'));
 });
 
 test('one archive record retains six lists, ST-only candidate context and no incomplete ST batch',()=>{

@@ -17,12 +17,12 @@ function rankingRecord(frame){
       ||!Array.isArray(c.missing)||c.missing.length!==c.total-c.aligned)return null;
   }else if(c.aligned!==c.total||c.missing?.length||s.pending.length)return null;
   if(Object.values(frame.sortings||{}).some(v=>!Array.isArray(v.scoring?.pending)||v.scoring.pending.length))return null;
-  const symbols=[...new Set([...(frame.beta||[]),...(frame.ranking_cohort?.excluded||[]).map(r=>r.symbol),...Object.values(frame.rankings||{mixed:frame.ranks||[]}).flat().map(r=>r.symbol),
+  const symbols=[...new Set([...(frame.beta||[]),...(frame.ranking_cohort?.excluded||[]).map(r=>r.symbol),...(frame.sortings?.premarket_position?.scoring?.excluded||[]).map(r=>r.symbol),...Object.values(frame.rankings||{mixed:frame.ranks||[]}).flat().map(r=>r.symbol),
     ...Object.values(frame.sortings||{}).flatMap(v=>Object.values(v.rankings||{}).flat().map(r=>r.symbol))])];
   const context=Object.fromEntries(symbols.map(symbol=>{
     const series=frame.series?.[symbol],points=series?.points||[];
     return [symbol,{issue:series?.issue||null,point:points.findLast(p=>p[0]+60<=frame.as_of)||null,source:series?.source||null,
-      ...(series?.beta_ema9?{beta_ema9:series.beta_ema9}:{}),...(series?.st_consistency?{st_consistency:series.st_consistency}:{}),...(series?.dc_breakout?{dc_breakout:series.dc_breakout}:{})}];
+      ...(series?.beta_ema9?{beta_ema9:series.beta_ema9}:{}),...(series?.st_consistency?{st_consistency:series.st_consistency}:{}),...(series?.dc_breakout?{dc_breakout:series.dc_breakout}:{}),...(series?.premarket_position?{premarket_position:series.premarket_position}:{})}];
   }));
   const payload={day:frame.day,as_of:frame.as_of,scoring:s,coverage:c,ranks:frame.ranks,...(frame.rankings?{rankings:frame.rankings}:{}),...(frame.sortings?{sortings:frame.sortings}:{}),context,
     ...(frame.ranking_session?{ranking_session:frame.ranking_session,universe:frame.universe}:{}),

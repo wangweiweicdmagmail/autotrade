@@ -1,0 +1,50 @@
+//@version=6
+indicator("盘前高低点归一化位置", shorttitle="Premarket Position", overlay=false, precision=4)
+// Observation only: real 04:00–09:30 New York candles define the reference.
+if not timeframe.isminutes or timeframe.multiplier != 1
+    runtime.error("盘前高低点位置请使用一分钟K线")
+string et = "America/New_York"
+int dayKey = year(time, et) * 10000 + month(time, et) * 100 + dayofmonth(time, et)
+bool newDay = na(dayKey[1]) or dayKey != dayKey[1]
+int start = timestamp(et, year(time, et), month(time, et), dayofmonth(time, et), 4, 0)
+int finish = timestamp(et, year(time, et), month(time, et), dayofmonth(time, et), 9, 30)
+bool premarket = not na(time(timeframe.period, "0400-0930:23456", et))
+bool regular = not na(time(timeframe.period, "0930-1600:23456", et))
+var float rangeHigh = na
+var float rangeLow = na
+var int rangeBars = 0
+var bool historyReady = false
+rangeHigh := newDay ? na : rangeHigh[1]
+rangeLow := newDay ? na : rangeLow[1]
+rangeBars := newDay ? 0 : nz(rangeBars[1], 0)
+// Sparse trading is valid; history truncated after 04:00 is not a full reference.
+historyReady := newDay ? (time <= start or (not na(time[1]) and time[1] < start)) : historyReady[1]
+if premarket
+    rangeHigh := na(rangeHigh) ? high : math.max(rangeHigh, high)
+    rangeLow := na(rangeLow) ? low : math.min(rangeLow, low)
+    rangeBars += 1
+float width = rangeHigh - rangeLow
+float midpoint = (rangeHigh + rangeLow) / 2.0
+// 0 forming; 1 usable; negative statuses explain unavailable references.
+int status = not regular ? 0 : not historyReady ? -3 : rangeBars == 0 ? -1 : na(width) or width <= 0 ? -2 : 1
+bool ready = status == 1
+float position = ready ? (close - midpoint) / (width / 2.0) : na
+plot(position, "Premarket_Position", color=position > 0 ? color.lime : color.red, offset=0)
+plot(rangeHigh, "Premarket_High", display=display.data_window, offset=0)
+plot(rangeLow, "Premarket_Low", display=display.data_window, offset=0)
+plot(midpoint, "Premarket_Midpoint", display=display.data_window, offset=0)
+plot(width, "Premarket_Width", display=display.data_window, offset=0)
+plot(rangeBars, "Premarket_Bars", display=display.data_window, offset=0)
+plot(start / 1000, "Premarket_Start", display=display.data_window, offset=0)
+plot(finish / 1000, "Premarket_End", display=display.data_window, offset=0)
+plot(historyReady ? 1 : 0, "Premarket_History_Ready", display=display.data_window, offset=0)
+plot(status, "Premarket_Status", display=display.data_window, offset=0)
+plot(ready ? 1 : 0, "Range_Ready", display=display.data_window, offset=0)
+plot(ready ? (position > 0 ? 1 : position < 0 ? -1 : 0) : 0, "Position_Direction", display=display.data_window, offset=0)
+// No executable entry or exit instructions.
+plot(0, "Entry_Signal", display=display.data_window, offset=0)
+plot(0, "Direction", display=display.data_window, offset=0)
+plot(float(na), "Entry_Price", display=display.data_window, offset=0)
+plot(float(na), "Long_Stop", display=display.data_window, offset=0)
+plot(float(na), "Short_Stop", display=display.data_window, offset=0)
+plot(float(na), "ATR", display=display.data_window, offset=0)

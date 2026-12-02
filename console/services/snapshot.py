@@ -109,7 +109,7 @@ class SnapshotService:
                 "candidate_ema9_filter": {"required": False, "period": 9, "interval_seconds": 300, "price_source": "bar.close", "ema_source": "ts.ema_9"},
                 "manual_entry_types": ["market","vwap_limit"],
                 "vwap_limit_levels": {"long":["vwap","upper"],"short":["vwap","lower"]},
-                "manual_stop_modes": ['atr_1','vwap_sigma'],
+                "manual_stop_modes": ['atr_1','atr_2','vwap_sigma'],
                 "manual_stop_atr_multiple": config.MANUAL_STOP_ATR_MULT,
                 "manual_profit_breakeven_r": 1,
                 "candidate_order_policy_version": 1,

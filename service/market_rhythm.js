@@ -1,4 +1,5 @@
 'use strict';
+const {PREMARKET_SCORE_CONTRACT,scorePremarketPosition}=require('./premarket_position');
 
 // Read-only perception model. Never imports an execution model or broker adapter.
 const fs = require('node:fs/promises');
@@ -141,7 +142,7 @@ function referenceEvents(row) {
   }
   return events.sort((a,b)=>a.time-b.time||a.type.localeCompare(b.type)).slice(-48);
 }
-function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SESSION,openingPositions={},stConsistency=null,dcBreakout=null}={}) {
+function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SESSION,openingPositions={},stConsistency=null,dcBreakout=null,premarketPositions=null}={}) {
   // The minute collector also observes non-ranking instruments such as WTI.
   // Only the declared ranking universe may set the cutoff or count as coverage.
   const universe=new Set(symbols),all=Object.values(series).filter(s=>universe.has(s.symbol)), stocks=all.filter(s=>!BETA.includes(s.symbol));
@@ -209,6 +210,22 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
     sortings={...sortings,dc_breakout:{scoring:{...DC_SCORE_CONTRACT,stock_session:marketSession,pending:waiting,eligible:rows.length+waiting.length,ready:rows.length},
       ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allDc.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
   }
+  if(premarketPositions!==null){
+    const rows=[],waiting=[],unavailable=[];
+    for(const symbol of cohort.eligible){
+      const row=scored.find(r=>r.symbol===symbol);
+      const facts=scorePremarketPosition(row,premarketPositions[symbol],asOf);
+      if(facts.ready)rows.push({symbol,...facts});
+      else if(facts.excluded)unavailable.push({symbol,reason:facts.reason});
+      else waiting.push({symbol,reason:facts.reason});
+    }
+    unavailable.sort((a,b)=>a.symbol.localeCompare(b.symbol));
+    const allPm=Object.entries(rankingViews(rows,Infinity));
+    const views=Object.fromEntries(allPm.map(([view,ranked])=>[view,ranked.slice(0,10)]));
+    sortings={...sortings,premarket_position:{scoring:{...PREMARKET_SCORE_CONTRACT,stock_session:marketSession,
+      pending:waiting,excluded:unavailable,eligible:rows.length+waiting.length,ready:rows.length},
+      ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allPm.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
+  }
   return {version:1,generated_at:now,as_of:asOf,day,columns:COLUMNS,...(sortings?{sortings}:{}),beta:BETA,ranks:rankings.mixed,rankings,rank_positions:rankPositions,
     universe:[...symbols],ranking_cohort:cohort,
     ranking_session:{version:1,phase:premarket?'premarket':'regular',
@@ -217,15 +234,20 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
     coverage:{received:current.length,aligned:fresh.length,ready:fresh.filter(s=>!s.issue).length,total:symbols.length,
       missing:symbols.filter(s=>!fresh.some(row=>row.symbol===s)),
       excluded:fresh.filter(s=>s.issue).map(s=>({symbol:s.symbol,reason:s.issue}))},
-    series:Object.fromEntries(current.map(s=>[s.symbol,{...s,...(stConsistency?.[s.symbol]?.time===s.last_closed?{st_consistency:stConsistency[s.symbol]}:{}),...(dcBreakout?.[s.symbol]?.time===s.last_closed?{dc_breakout:dcBreakout[s.symbol]}:{}),metrics:undefined,events:referenceEvents(s)}]))};
+    series:Object.fromEntries(current.map(s=>[s.symbol,{...s,...(stConsistency?.[s.symbol]?.time===s.last_closed?{st_consistency:stConsistency[s.symbol]}:{}),...(dcBreakout?.[s.symbol]?.time===s.last_closed?{dc_breakout:dcBreakout[s.symbol]}:{}),...(premarketPositions?.[s.symbol]?.time===s.last_closed?{premarket_position:premarketPositions[s.symbol]}:{}),metrics:undefined,events:referenceEvents(s)}]))};
 }
 function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFrame=null,onError=()=>{},clock=()=>Date.now()/1000}) {
-  const series={},signatures=new Map(),openingPositions={},openingKeys=new Map(),stConsistency={},stKeys=new Map(),dcBreakout={},dcKeys=new Map(),fiveMinute={},fiveKeys=new Map(),published=new Map(); let dirty=false,busy=false,changedAt=0,repairStatus=null,repairKey='';
+  const series={},signatures=new Map(),openingPositions={},openingKeys=new Map(),stConsistency={},stKeys=new Map(),dcBreakout={},dcKeys=new Map(),premarketKeys=new Map(),fiveMinute={},fiveKeys=new Map(),published=new Map(); let premarketPositions=null,dirty=false,busy=false,changedAt=0,repairStatus=null,repairKey='';
   function changed(now){if(!dirty)changedAt=now;dirty=true;}
   return {
     observeRepairStatus(value,now){
       const key=JSON.stringify(value);if(key===repairKey)return;
       repairKey=key;repairStatus=value;changed(now);
+    },
+    observePremarketPosition(symbol,output,now){
+      if(REFERENCES.has(symbol))return;
+      const key=JSON.stringify(output??null);if(premarketKeys.get(symbol)===key)return;
+      premarketKeys.set(symbol,key);premarketPositions??={};premarketPositions[symbol]=output??null;changed(now);
     },
     observeDcBreakout(symbol,output,now){
       if(REFERENCES.has(symbol))return;
@@ -292,7 +314,7 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
       if (!dirty||busy||!cachePath||now-changedAt<3) return;
       busy=true; dirty=false;
       try {
-        const frame=buildFrame(series,symbols,now,fiveMinute,{marketSession,openingPositions,stConsistency,dcBreakout});
+        const frame=buildFrame(series,symbols,now,fiveMinute,{marketSession,openingPositions,stConsistency,dcBreakout,premarketPositions});
         if(repairStatus)frame.minute_repair=repairStatus;
         // Give simultaneous subscriptions ten seconds to coalesce. No per-stock
         // publication, and no frozen batch containing only the first arrival.
@@ -307,7 +329,7 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
         await fs.rename(temporary,cachePath);
       } catch(error) {dirty=true; throw error;} finally {busy=false;}
     },
-    reset(symbol) {delete stConsistency[symbol];stKeys.delete(symbol);delete dcBreakout[symbol];dcKeys.delete(symbol);delete openingPositions[symbol];openingKeys.delete(symbol);signatures.delete(symbol);fiveKeys.delete(symbol);published.delete(symbol);delete fiveMinute[symbol];delete series[symbol];dirty=true;},
+    reset(symbol) {if(premarketPositions)delete premarketPositions[symbol];premarketKeys.delete(symbol);delete stConsistency[symbol];stKeys.delete(symbol);delete dcBreakout[symbol];dcKeys.delete(symbol);delete openingPositions[symbol];openingKeys.delete(symbol);signatures.delete(symbol);fiveKeys.delete(symbol);published.delete(symbol);delete fiveMinute[symbol];delete series[symbol];dirty=true;},
   };
 }
 module.exports={BETA,COLUMNS,REFERENCES,calculateSeries,buildFrame,createMarketRhythm,session,minuteSubscriptionOptions};

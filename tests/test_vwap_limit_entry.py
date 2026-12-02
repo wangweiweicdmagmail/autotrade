@@ -50,7 +50,7 @@ def test_http_recomputes_limit_stop_and_size_ignoring_browser_prices(manual_mark
     expected_stop=(94.99 if side=='long' else 105.01) if stop_mode=='atr_1' else reference+(-2 if side=='long' else 2)
     assert sent['entry_order_type']=='LMT' and sent['limit_type']=='vwap_limit'
     assert sent['limit_px']==reference and sent['stop_px']==expected_stop
-    assert sent['qty']==int(500/abs(reference-expected_stop))
+    assert sent['qty']==int(800/abs(reference-expected_stop))
     assert sent['risk_ref_px']==0  # LMT sizing uses its fixed price, not the market price.
     intent=sent['signal_snapshot']['rhythm_entry']
     assert intent['limit_level']==level and intent['entry_reference']==reference
@@ -140,7 +140,7 @@ def test_new_confirmation_between_initial_check_and_pricing_cannot_mix_band_or_s
         vwap_limit_level='vwap',manual_stop_mode='vwap_sigma',limit_px=100,stop_px=98)
     assert run(c.app.trading.api_place_limit_stop(request))['ok']
     sent=c.place.await_args.kwargs
-    assert sent['limit_px']==98 and sent['stop_px']==95 and sent['qty']==166
+    assert sent['limit_px']==98 and sent['stop_px']==95 and sent['qty']==266
     frozen=sent['signal_snapshot']['rhythm_entry'];admitted=sent['signal_snapshot']['candidate_admission']
     assert frozen['sigma']==admitted['sigma']==3
     assert frozen['direction_fact']['id']==admitted['direction_fact']['id']

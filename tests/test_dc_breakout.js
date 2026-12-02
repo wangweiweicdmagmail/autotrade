@@ -109,7 +109,7 @@ test('production replay adds DC, archives its evidence and exposes all views und
  const seats=rhythmDisplaySlots(null,ui,[],'mixed','dc_breakout');assert.equal(seats.candidateSnapshotId,'nine-views');
  assert.equal(seats.rankingSort,'dc_breakout');assert.equal(seats.candidateRows[0].dc_count,10);
  const description=MarketRhythm.methods.scoreDescription.call({clock:()=> '09:30',number:String,signed:String,gridLocation:()=> 'TV'},actual.sortings.dc_breakout.ranks[0]);
- assert.match(description,/一分钟DC（60）/);assert.match(MarketRhythm.template,/DC持续突破/);assert.match(description,/按DC方向开仓/);
+ assert.match(description,/一分钟DC（60）/);assert(MarketRhythm.computed.sortOptions().some(o=>o.value==='dc_breakout'&&o.label==='DC持续突破'));assert.match(description,/按DC方向开仓/);
 });
 test('real live minute worker publishes DC confirmed output alongside the existing models',async()=>{
  const {EventEmitter,once}=require('node:events'),events=new EventEmitter();

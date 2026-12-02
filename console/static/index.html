@@ -291,8 +291,8 @@
               <el-option v-if="slot.side==='short'" label="空头下轨 −1σ" value="lower"></el-option>
             </el-select>
           </div>
-          <div class="manual-risk-control"><label>本次风险 $<el-input-number :model-value="slot.requestedRiskUsd" @change="setManualRisk(i,$event)" :min="1" :max="status.risk_per_trade_usd || 500" :precision="2" :step="10" :disabled="placing" controls-position="right" aria-label="手动本次风险金额"></el-input-number></label><small>默认 ${{ status.risk_per_trade_usd || 500 }} · 按金额计算股数</small></div>
-          <div class="market-direction-control"><label>初始止损 <el-select v-model="slots[i].stopMode" :disabled="placing" style="width:230px"><el-option label="1分钟 VWAP 1σ（默认）" value="vwap_sigma" :disabled="!status.manual_stop_modes?.includes('vwap_sigma')"></el-option><el-option label="5分钟 1×ATR（至少K线外）" value="atr_1"></el-option></el-select></label></div>
+          <div class="manual-risk-control"><label>本次风险 $<el-input-number :model-value="slot.requestedRiskUsd" @change="setManualRisk(i,$event)" :min="1" :max="status.risk_per_trade_usd || 800" :precision="2" :step="10" :disabled="placing" controls-position="right" aria-label="手动本次风险金额"></el-input-number></label><small>默认 ${{ status.risk_per_trade_usd || 800 }} · 按金额计算股数</small></div>
+          <div class="market-direction-control"><label>初始止损 <el-select v-model="slots[i].stopMode" :disabled="placing" style="width:230px"><el-option label="1分钟 VWAP 1σ（默认）" value="vwap_sigma" :disabled="!status.manual_stop_modes?.includes('vwap_sigma')"></el-option><el-option label="5分钟 2×ATR（至少K线外）" value="atr_2" :disabled="!status.manual_stop_modes?.includes('atr_2')"></el-option></el-select></label></div>
           <section v-if="slot.limitType === 'rhythm_market'" class="candidate-order-settings" aria-label="候选预订单设置">
             <small>盈利达到1R自动保本；定时保本和跟踪止盈在“候选与订单”顶部设置。</small>
           </section>
@@ -340,7 +340,7 @@
             <el-select v-if="selectedAutoModel.manual_direction" v-model="autoDirection" size="small" style="width:100px" aria-label="启动方向" :disabled="autoBusy || demoMode">
               <el-option label="做多" :value="1"></el-option><el-option label="做空" :value="-1"></el-option>
             </el-select>
-            <label class="execution-risk" title="默认500美元，可降低本次新实例风险；不改已有实例">首仓风险 $<el-input-number :model-value="autoRiskSelection.requested" @change="setAutoRisk" :min="1" :max="autoRiskSelection.ceiling" :precision="2" :step="10" :disabled="autoBusy || demoMode" size="small" controls-position="right" aria-label="策略本次首仓风险金额"></el-input-number></label>
+            <label class="execution-risk" :title="'默认'+(status.risk_per_trade_usd || 800)+'美元，可降低本次新实例风险；不改已有实例'">首仓风险 $<el-input-number :model-value="autoRiskSelection.requested" @change="setAutoRisk" :min="1" :max="autoRiskSelection.ceiling" :precision="2" :step="10" :disabled="autoBusy || demoMode" size="small" controls-position="right" aria-label="策略本次首仓风险金额"></el-input-number></label>
             <el-button size="small" type="primary" :disabled="demoMode" :loading="autoBusy" @click="startAuto">{{ autoBusy ? autoQuoteStage : '启动执行实例' }}</el-button>
             <el-button size="small" class="execution-options-toggle" :aria-expanded="executionParamsOpen" aria-controls="execution-options" @click="executionParamsOpen = !executionParamsOpen">执行参数 {{ executionParamsOpen ? '▴' : '▾' }}</el-button>
             <el-button v-if="demoMode" size="small" type="warning" @click="demoMode = false">退出演示</el-button>
@@ -350,7 +350,7 @@
             <span>{{ profileName(selectedAutoModel.execution_profile) }} · 初始止损来自 Pine · 首仓风险预算仅作用于新建仓</span>
           </div>
           <div class="execution-options" id="execution-options" v-show="executionParamsOpen">
-            <span class="scope-note">首仓预算默认500美元，可在启动前下调；各实例行显示实际生效的预算与规则。</span>
+            <span class="scope-note">首仓预算默认 ${{ status.risk_per_trade_usd || 800 }}，可在启动前下调；各实例行显示实际生效的预算与规则。</span>
           <span class="auto-params" v-if="autoModel === 'ema9_pyramid' && autoInstanceId === 'default'">
             <small class="muted">默认实例执行参数 · 修改后立即保存，作用于该引擎后续判断；各行显示实际生效值</small>
             <span class="risk-label">自动保本</span>

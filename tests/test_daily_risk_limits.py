@@ -27,13 +27,13 @@ def test_production_injection_and_snapshot(console_app):
  c=console_app
  assert config.RISK_DAILY_LOSS_HALT_ENABLED is False
  c.risk_gate.cfg=replace(c.risk_gate.cfg,daily_loss_halt_enabled=True)
- assert config.RISK_PER_TRADE_USD==c.risk_gate.cfg.per_trade_usd==500
- assert c.risk_gate.cfg.max_total_risk_usd==c.risk_gate.cfg.max_direction_risk_usd==1200
+ assert config.RISK_PER_TRADE_USD==c.risk_gate.cfg.per_trade_usd==800
+ assert c.risk_gate.cfg.max_total_risk_usd==3000 and c.risk_gate.cfg.max_direction_risk_usd==2000
  assert c.risk_gate.cfg.daily_loss_limit_usd==2000 and c.risk_gate.cfg.daily_loss_halt_enabled
  c.accounts._equity_cache.update(equity=100000,daily_pnl=-1700,daily_realized_pnl=-1800,ts=__import__('time').time())
  status=run(c.snapshot.build_snapshot())['status']
  assert status['available_entry_risk_usd']==200 and status['daily_remaining_risk_usd']==200
- assert status['daily_loss_halt_enabled'] and status['risk_per_trade_usd']==500
+ assert status['daily_loss_halt_enabled'] and status['risk_per_trade_usd']==800
  assert status['block_losing_additions'] and status['stop_widening_guard_enabled']
 
 @pytest.mark.parametrize('pnl',[None,float('nan'),float('inf'),True,1.7976931348623157e308])
@@ -151,7 +151,7 @@ def test_disabled_daily_guard_does_not_wait_for_pnl_or_block_entry(console_app, 
   c=console_app;c.gateway.realized_pnl=AsyncMock(side_effect=AssertionError('Disabled status must not query PnL'))
   c.accounts._equity_cache['ts']=0
   status=(await c.snapshot.build_snapshot())['status']
-  assert not status['daily_loss_halt_enabled'] and status['available_entry_risk_usd']==500
+  assert not status['daily_loss_halt_enabled'] and status['available_entry_risk_usd']==800
   assert status['daily_risk_ready'] and not status['daily_risk_block_reason']
   c.gateway.realized_pnl.assert_not_awaited()
  run(scenario())

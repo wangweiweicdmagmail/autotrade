@@ -2,7 +2,7 @@
 const {createLocalIndicators}=require('./pinets_live');
 const {MINUTE_HISTORY}=require('./market_session');
 const {rankingInput}=require('./ranking_session');
-const keys=['opening_position','st_consistency','dc_breakout'];
+const keys=['opening_position','st_consistency','dc_breakout','premarket_position'];
 // Isolated calculation view: do not overwrite realtime strategy snapshots/quotes.
 function createRankingObservers({rhythm,onError=()=>{},clock=()=>Date.now()/1000,makeLocal=createLocalIndicators}={}){
  const local=makeLocal({intervalSeconds:60,barLimit:MINUTE_HISTORY,minBars:10,workers:2,indicatorKeys:keys,
@@ -12,6 +12,7 @@ function createRankingObservers({rhythm,onError=()=>{},clock=()=>Date.now()/1000
    rhythm.observeOpeningPosition(symbol,closed('opening_position'),now);
    rhythm.observeStConsistency(symbol,closed('st_consistency'),now);
    rhythm.observeDcBreakout(symbol,closed('dc_breakout'),now);
+   rhythm.observePremarketPosition?.(symbol,closed('premarket_position'),now);
   },onError});
  return {
   observe(symbol,rows,infos,receivedAt){

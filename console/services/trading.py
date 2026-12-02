@@ -24,10 +24,10 @@ class TradingService:
     def __init__(self, context):
         self.context = context
 
-    def _rhythm_entry_plan(self, symbol, data, now, stop_mode='atr_1', *, ranking='trend', view='mixed', limit_level=None, sort='position', selected_side=None):
+    def _rhythm_entry_plan(self, symbol, data, now, stop_mode='atr_2', *, ranking='trend', view='mixed', limit_level=None, sort='position', selected_side=None):
         """Manual entry intent, using the same closed-minute perception as the panel."""
         stamp = now.timestamp()
-        atr_multiple = 2.0 if stop_mode == 'atr_2' else config.MANUAL_STOP_ATR_MULT
+        atr_multiple = 1.0 if stop_mode == 'atr_1' else 2.0
         atr_source = 'market_2atr_outside_bar' if stop_mode == 'atr_2' else 'market_1atr_outside_bar'
         if now.weekday() >= 5 or not 570 <= now.hour * 60 + now.minute < 960:
             raise HTTPException(400, "轨道市价单仅使用当日常规盘轨道")
@@ -104,7 +104,7 @@ class TradingService:
         if mode not in ('atr_1', 'atr_2'):
             raise ValueError('手动止损模式无效')
         # Preserve the multiplier on an existing legacy order during repricing.
-        multiple = 2.0 if mode == 'atr_2' else config.MANUAL_STOP_ATR_MULT
+        multiple = 2.0 if mode == 'atr_2' else 1.0
         return self._market_prices(data,side,now=now,reference_px=reference,atr_multiple=multiple,
             allow_missing_atr=now.weekday()<5 and 570<=now.hour*60+now.minute<580)[1]
 
@@ -643,8 +643,7 @@ class TradingService:
             "vwap_limit",
         ):
             raise HTTPException(400, f"不支持的限价类型: {req.limit_type}")
-        if not opening_breakout and req.manual_stop_mode == 'atr_2':
-            raise HTTPException(409, '手动止损已更新为1×ATR，请刷新开仓卡片后重试；已有订单不变')
+        manual_atr_multiple = {'atr_1':1.0,'atr_2':2.0}.get(req.manual_stop_mode,config.MANUAL_STOP_ATR_MULT)
         manual_direction = req.market_direction_mode == "manual"
         user_manual_available = recent_manual and getattr(self.context.order_mgr,'manual_entry_admission',None) is not None
         # rhythm_sigma remains an accepted legacy identifier, using the new ATR policy.
@@ -776,7 +775,7 @@ class TradingService:
         elif req.limit_type == "market":
             try:
                 limit_px, stop_px = self.context.trading._market_prices(data, req.side, now=now,
-                    allow_missing_atr=opening or req.manual_stop_mode=='vwap_sigma')
+                    allow_missing_atr=opening or req.manual_stop_mode=='vwap_sigma',atr_multiple=manual_atr_multiple)
             except ValueError as e:
                 raise HTTPException(400, str(e))
         if not opening_breakout and (candidate_evidence is not None or req.manual_stop_mode=='vwap_sigma'):
@@ -847,13 +846,13 @@ class TradingService:
             market_direction_st_1m=market_direction,
         )
         if rhythm_entry:
-            signal_snapshot.update(stop_source=rhythm_evidence.get("stop_source", "market_1atr_outside_bar"), rhythm_entry=rhythm_evidence,
+            signal_snapshot.update(stop_source=rhythm_evidence.get("stop_source", f"market_{int(manual_atr_multiple)}atr_outside_bar"), rhythm_entry=rhythm_evidence,
                                    market_direction_mode="rhythm", stop_bar_time=bar["time"],
                                    stop_atr_interval_seconds=300, stop_atr_multiple=rhythm_evidence.get("stop_atr_multiple", config.MANUAL_STOP_ATR_MULT),
                                    stop_atr_value=rhythm_evidence["stop_atr_value"])
         elif market_entry:
-            signal_snapshot.update(stop_source="market_1atr_outside_bar", stop_bar_time=bar["time"],
-                                   stop_atr_multiple=config.MANUAL_STOP_ATR_MULT, stop_atr_interval_seconds=300,
+            signal_snapshot.update(stop_source=f"market_{int(manual_atr_multiple)}atr_outside_bar", stop_bar_time=bar["time"],
+                                   stop_atr_multiple=manual_atr_multiple, stop_atr_interval_seconds=300,
                                    market_direction_st_1m=market_direction,
                                    market_direction_mode=req.market_direction_mode,
                                    range_direction_confirmed=req.range_direction_confirmed,
@@ -877,8 +876,8 @@ class TradingService:
                 if candidate_evidence.get('entry_policy')=='manual_user_side_v1':
                     signal_snapshot.update(market_direction_mode='manual',manual_market_side=req.side,
                         recommended_side=candidate_evidence.get('recommended_side'),direction_selection='user')
-                if req.manual_stop_mode=='atr_1':
-                    signal_snapshot.update(stop_source='market_1atr_outside_bar',stop_atr_multiple=config.MANUAL_STOP_ATR_MULT,
+                if req.manual_stop_mode in ('atr_1','atr_2'):
+                    signal_snapshot.update(stop_source=f'market_{int(manual_atr_multiple)}atr_outside_bar',stop_atr_multiple=manual_atr_multiple,
                         stop_atr_interval_seconds=300,stop_bar_time=bar['time'])
             if req.manual_stop_mode=='vwap_sigma':
                 signal_snapshot.update(stop_source='manual_vwap_sigma',stop_atr_multiple=None,stop_sigma_multiple=1,
@@ -908,7 +907,7 @@ class TradingService:
             reprice_bar_time=reprice_bar_time,
             breakout_px=breakout_px,
             max_position_pct=position_cap,
-            atr_mult=config.MANUAL_STOP_ATR_MULT if rhythm_entry or market_entry or candidate_evidence is not None else self.context.settings._stop_atr_mult(),
+            atr_mult=manual_atr_multiple if rhythm_entry or market_entry or candidate_evidence is not None else self.context.settings._stop_atr_mult(),
             trader=trader,
             risk_ref_px=risk_ref_px,
             manual_entry=True,
