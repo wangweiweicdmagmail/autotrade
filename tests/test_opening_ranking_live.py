@@ -3,6 +3,7 @@ from copy import deepcopy
 from datetime import datetime
 from unittest.mock import AsyncMock
 import pytest
+import config
 from console.schemas import LimitStopOrderRequest
 from console.services.rhythm import MarketRhythmReader
 from execution.entry_admission import candidate_snapshot,check_candidate
@@ -65,7 +66,8 @@ def test_full_pool_ranks_must_agree_with_top_ten(tmp_path):
 
 
 @pytest.mark.parametrize('view',['mixed','long','short'])
-def test_before_0945_is_a_hard_entry_boundary_even_with_a_claimed_complete_board(view):
+def test_disabled_opening_trial_blocks_early_entry_even_with_a_claimed_complete_board(view, monkeypatch):
+    monkeypatch.setattr(config, 'OPENING_15M_ENTRY_ENABLED', False)
     early=datetime.fromisoformat('2026-11-19T09:44:59-05:00').timestamp()
     data=frame();result=check_candidate(candidate_snapshot(data,early,market(now=early),view=view),SYM,'long')
     assert not result['ok'] and '09:45' in result['reason']
@@ -73,7 +75,8 @@ def test_before_0945_is_a_hard_entry_boundary_even_with_a_claimed_complete_board
 
 
 @pytest.mark.parametrize('manual',[False,True])
-def test_order_manager_rechecks_the_first_fifteen_minutes_without_sending_a_parent_or_stop(tmp_path,manual):
+def test_order_manager_rechecks_disabled_opening_trial_without_sending_a_parent_or_stop(tmp_path,manual,monkeypatch):
+    monkeypatch.setattr(config, 'OPENING_15M_ENTRY_ENABLED', False)
     early=datetime.fromisoformat('2026-11-19T09:44:59-05:00').timestamp()
     mgr=make_mgr(tmp_path);mgr._gw.place_market_with_stop=AsyncMock(return_value={})
     mgr.entry_admission=lambda symbol,side,now:check_candidate(candidate_snapshot(frame(),early,market(now=early)),symbol,side)

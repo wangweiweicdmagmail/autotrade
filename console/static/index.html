@@ -7,9 +7,9 @@
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="https://unpkg.com/element-plus@2.9.1/dist/index.css" />
   <link rel="stylesheet" href="https://unpkg.com/element-plus@2.9.1/theme-chalk/dark/css-vars.css" />
-  <link rel="stylesheet" href="/static/style.css?v=candidate-policy-live-v11" />
+  <link rel="stylesheet" href="/static/style.css?v=entry-check-risk-v1" />
   <link rel="stylesheet" href="/static/vwap-distribution.css?v=vwap-display-grace" />
-  <link rel="stylesheet" href="/static/market-rhythm.css?v=compact-orders-v3" />
+  <link rel="stylesheet" href="/static/market-rhythm.css?v=ranking-gap-cohort-v1" />
   <link rel="stylesheet" href="/static/research-review.css?v=1" />
 </head>
 <body>
@@ -62,7 +62,6 @@
         </div>
         <div class="status-row">
           <span class="stat-item">净值 <b>{{ fmtMoney(status.equity) }}</b></span>
-          <span class="stat-item">日盈亏 <b :class="pnlClass(status.daily_pnl)">{{ fmtMoney(status.daily_pnl) }}</b></span>
           <span class="stat-item">风险 <b :class="totalRiskClass">${{ fmtMoney(status.total_risk_usd) }}/{{ fmtMoney(status.max_total_risk_usd) }}</b></span>
           <span class="stat-item" title="保本后剩余风险归零，多空各自计算">多 / 空风险 <b>${{ fmtMoney(status.long_risk_usd) }} / ${{ fmtMoney(status.short_risk_usd) }}</b><small> 各限 ${{ fmtMoney(status.max_direction_risk_usd) }}</small></span>
           <span class="stat-item">仓位 <b>{{ status.total_position_pct == null ? '—' : status.total_position_pct + '%' }}</b></span>
@@ -130,18 +129,36 @@
     <el-drawer v-model="settingsVisible" title="参数与通知 · 按作用范围管理" size="min(520px, 96vw)">
       <div class="settings-content">
         <h3>手动交易 · 本客户端</h3>
-        <label>每笔风险预算（美元）<strong>{{ riskUsd || "—" }}</strong></label>
-        <label>单只股票最大仓位 <b>{{ maxPositionPct }}%（账户净值）</b></label>
-        <p>每笔风险预算由系统配置。最大仓位比例保存在当前客户端。</p>
+        <label>本次可用风险（美元）<strong>{{ riskUsd || "—" }}</strong></label>
+        <p>单笔上限 ${{ fmtMoney(status.risk_per_trade_usd) }}；当日剩余额度 ${{ fmtMoney(status.daily_remaining_risk_usd) }}，已有持仓与挂单风险需先扣除。</p>
+        <label>单笔最大仓位 <b>{{ maxPositionPct }}%（账户净值）</b></label>
+        <p>每笔风险预算由系统配置。同一股票可加仓，累计仓位不受140%限制；单笔仍受仓位上限约束。</p>
         <h3>ATR 止损参数 · 全局设置</h3>
         <label>手动及相关历史流程 ATR 倍数<el-input-number v-model="atrMult" :min="0.2" :max="5" :step="0.1" controls-position="right" @focus="atrMultDirty = true" @blur="atrMultDirty = false" @change="saveAtrMult"></el-input-number></label>
         <p>修改后立即保存到服务端。Pine 策略模型的初始止损来自其输出，此参数不统一覆盖各策略的止损。</p>
         <h3>通知 · 全局设置</h3>
         <label>iMessage 告警收件人<el-input v-model="imessageRecipient" placeholder="留空关闭该通道" @focus="imessageDirty = true" @blur="imessageDirty = false" @change="saveImessage"></el-input></label>
         <p>编辑完成后立即保存。局部实例演示不会隔离这些真实配置。</p>
-        <h3>账户风控 · 当前有效值</h3><p>风险敞口 ${{ fmtMoney(status.total_risk_usd) }} / 上限 ${{ fmtMoney(status.max_total_risk_usd) }}；账户仓位 {{ status.total_position_pct == null ? '未知' : status.total_position_pct + '%' }}。此处只读。</p>
+        <h3>账户风控 · 当前有效值</h3><p>开盘前15分钟交易：{{ status.opening_15m_entry_enabled ? '允许（09:30起）' : '关闭（09:45起）' }}；仍须确认行情、方向与风控就绪。</p><p>日亏损熔断：{{ status.daily_loss_halt_enabled ? '开启' : '关闭' }} · ${{ fmtMoney(status.daily_loss_limit_usd) }}（已实现净盈亏，美东日期）；{{ status.halted ? '当日已熔断' : status.daily_risk_block_reason || '开仓前再次核对' }}</p><p>风险敞口 ${{ fmtMoney(status.total_risk_usd) }} / 上限 ${{ fmtMoney(status.max_total_risk_usd) }}；账户仓位 {{ status.total_position_pct == null ? '未知' : status.total_position_pct + '%' }}。此处只读。</p>
       </div>
     </el-drawer>
+    <el-dialog v-model="recordCleanup.visible" title="清理无仓记录" width="min(820px, 96vw)" :close-on-click-modal="!recordCleanup.saving" :show-close="!recordCleanup.saving">
+      <p>核对券商余仓、活动订单及完整成交链后，只修正本地记录。保留原成交与历史，不发送交易指令。</p>
+      <div v-loading="recordCleanup.loading">
+        <el-table :data="recordCleanup.candidates" size="small" @selection-change="recordCleanup.selected=$event">
+          <el-table-column type="selection" width="42"></el-table-column>
+          <el-table-column prop="symbol" label="标的" min-width="100"></el-table-column>
+          <el-table-column prop="lot_id" label="批次" min-width="120"></el-table-column>
+          <el-table-column label="修正为" width="90"><template #default="{row}">{{ orderState(row.target_state) }}</template></el-table-column>
+          <el-table-column prop="qty" label="成交股数" width="85"></el-table-column>
+          <el-table-column label="平仓价格" width="100"><template #default="{row}">{{ row.exit_px == null ? '—' : fmt2(row.exit_px) }}</template></el-table-column>
+          <el-table-column label="平仓时间" min-width="130"><template #default="{row}">{{ row.closed_at ? orderTime(row.closed_at) : '—' }}</template></el-table-column>
+        </el-table>
+        <p v-if="!recordCleanup.loading && !recordCleanup.candidates.length" class="muted">没有已核实可清理的记录。</p>
+        <el-collapse v-if="recordCleanup.blocked.length"><el-collapse-item :title="'保留 '+recordCleanup.blocked.length+' 笔未能核实的记录'" name="blocked"><div v-for="row in recordCleanup.blocked" :key="row.lot_id">{{ row.symbol }} · {{ row.lot_id }}：{{ row.reason }}</div></el-collapse-item></el-collapse>
+      </div>
+      <template #footer><el-button :disabled="recordCleanup.saving" @click="recordCleanup.visible=false">取消</el-button><el-button type="primary" :loading="recordCleanup.saving" :disabled="recordCleanup.loading || !recordCleanup.selected.length" @click="applyRecordCleanup">确认修正选中记录</el-button></template>
+    </el-dialog>
     <el-dialog v-model="globalControlsVisible" title="全局控制 · 全部自动执行实例" width="min(620px, 96vw)">
       <p>此处操作覆盖全部策略模型及执行实例，与启动表单的选择无关，不包含未接管的手动订单。</p>
       <p>暂停新入场不会撤销已有挂单；保护与退出仍由现有规则管理。退出全部交易组会请求撤单和平仓，完成情况以实际订单状态为准。</p>
@@ -211,18 +228,32 @@
       <div v-if="!deckCollapsed" class="deck">
         <section class="grid deck-grid">
         <div v-for="(slot, i) in slotRows" :key="i" class="tile" :class="slot.side === 'long' ? 'tile-long' : (slot.side === 'short' ? 'tile-short' : '')">
-          <!-- 第一行：选股 + 现价 -->
+          <!-- Quote显示独立于已收盘K线，不拿K线收盘冒充最新成交价。 -->
           <div class="tile-head">
-            <el-select v-model="slots[i].symbol" filterable placeholder="选择股票" class="tile-select" :ref="el => setSelectRef(el, i)" @keyup.enter="confirmSelect(i)">
+            <el-select v-model="slots[i].symbol" filterable allow-create default-first-option placeholder="输入股票代码，不限榜单" aria-label="手动交易标的" class="tile-select" :ref="el => setSelectRef(el, i)" @change="normalizeManualSymbol(i, $event)" @keyup.enter="confirmSelect(i)">
               <el-option v-for="sym in manualSymbols" :key="sym" :label="sym.split(':').pop()" :value="sym"></el-option>
             </el-select>
-            <span class="price-value">{{ slot.close }}</span>
+            <div class="manual-quote-last" :class="{ 'quote-stale': !slot.quoteView.fresh }" :title="slot.quoteView.ageText">
+              <span>{{ slot.quoteView.priceLabel || '最新成交' }}</span><b>{{ slot.quoteView.price }}</b><small>{{ slot.quoteView.status }}</small>
+            </div>
           </div>
+
+          <section class="manual-quote-grid" aria-label="实时成交与买卖报价">
+            <div :class="{ 'quote-stale': !slot.quoteView.bidFresh }"><span>买一 Bid</span><b>{{ slot.quoteView.bid }}</b></div>
+            <div :class="{ 'quote-stale': !slot.quoteView.askFresh }"><span>卖一 Ask</span><b>{{ slot.quoteView.ask }}</b></div>
+            <div :class="{ 'quote-stale': !slot.quoteView.spreadFresh, 'quote-crossed': slot.quoteView.crossed }" :title="slot.quoteView.spreadTitle">
+              <span>{{ slot.quoteView.spreadLabel }}</span><b>{{ slot.quoteView.spread }}</b>
+            </div>
+            <div class="manual-quote-percentages">
+              <span :class="{ 'quote-stale': !slot.quoteView.spreadFresh }" :title="slot.quoteView.spreadTitle">价差占比 <b>{{ slot.quoteView.spreadPct }}</b></span>
+              <span title="止损价格 · 入场参考价到止损价的距离 ÷ 入场参考价 × 100%">止损 <b class="stop">{{ slot.stopPx ?? '—' }}</b><b class="stop">（{{ Number.isFinite(slot.stopDistPct) ? slot.stopDistPct.toFixed(2) + '%' : '—' }}）</b></span>
+            </div>
+          </section>
 
           <!-- 趋势开仓提供市价／VWAP限价；其他手动入口保留兼容代码并隐藏。 -->
           <el-tabs v-model="slots[i].limitType" class="tile-tabs" stretch>
             <el-tab-pane v-if="false" label="市价单" name="market"></el-tab-pane>
-            <el-tab-pane label="趋势开仓" name="rhythm_market"></el-tab-pane>
+            <el-tab-pane label="手动开仓" name="rhythm_market"></el-tab-pane>
             <el-tab-pane v-if="false" label="EMA快线" name="ema"></el-tab-pane>
             <el-tab-pane v-if="false" label="通道边沿" name="channel"></el-tab-pane>
             <el-tab-pane v-if="false" label="中点限价单" name="midpoint"></el-tab-pane>
@@ -245,7 +276,13 @@
             </template>
           </div>
 
-          <div v-if="!status.candidate_entry_required && slot.limitType === 'rhythm_market'" class="market-direction-control"><b>{{ slot.side === 'long' ? '趋势做多' : slot.side === 'short' ? '趋势做空' : '等待候选趋势' }}</b><small v-if="!slot.ready">{{ slot.blockReason || '候选或行情未就绪' }}</small></div>
+          <div v-if="slot.limitType === 'rhythm_market'" class="market-direction-control">
+            <span class="indic-label">系统建议：{{ slot.recommendedSide === 'long' ? '做多' : slot.recommendedSide === 'short' ? '做空' : '暂无方向' }} · 仅供参考</span>
+            <el-radio-group :model-value="slot.side" :disabled="placing || status.manual_entry_direction_version !== 1 || !slot.symbol" aria-label="开仓方向" @change="setManualEntrySide(i,$event)">
+              <el-radio-button value="long">做多</el-radio-button><el-radio-button value="short">做空</el-radio-button>
+            </el-radio-group>
+            <small v-if="status.manual_entry_direction_version !== 1">重启控制台后可自选方向</small>
+          </div>
           <div v-if="slot.limitType === 'rhythm_market'" class="market-direction-control">
             <el-radio-group :model-value="slot.orderType" :disabled="placing" @change="setCandidateOrderType(i,$event)"><el-radio-button value="MKT">市价单</el-radio-button><el-radio-button value="LMT">限价单</el-radio-button></el-radio-group>
             <el-select v-if="slot.orderType==='LMT'" v-model="slots[i].limitLevel" :disabled="placing" style="width:180px" aria-label="VWAP回踩限价">
@@ -254,20 +291,17 @@
               <el-option v-if="slot.side==='short'" label="空头下轨 −1σ" value="lower"></el-option>
             </el-select>
           </div>
-          <div class="market-direction-control"><label>初始止损 <el-select v-model="slots[i].stopMode" :disabled="placing" style="width:230px"><el-option label="5分钟 2×ATR（至少K线外）" value="atr_2"></el-option><el-option label="1分钟 VWAP 1σ" value="vwap_sigma" :disabled="!status.manual_stop_modes?.includes('vwap_sigma')"></el-option></el-select></label></div>
+          <div class="manual-risk-control"><label>本次风险 $<el-input-number :model-value="slot.requestedRiskUsd" @change="setManualRisk(i,$event)" :min="1" :max="status.risk_per_trade_usd || 500" :precision="2" :step="10" :disabled="placing" controls-position="right" aria-label="手动本次风险金额"></el-input-number></label><small>默认 ${{ status.risk_per_trade_usd || 500 }} · 按金额计算股数</small></div>
+          <div class="market-direction-control"><label>初始止损 <el-select v-model="slots[i].stopMode" :disabled="placing" style="width:230px"><el-option label="1分钟 VWAP 1σ（默认）" value="vwap_sigma" :disabled="!status.manual_stop_modes?.includes('vwap_sigma')"></el-option><el-option label="5分钟 1×ATR（至少K线外）" value="atr_1"></el-option></el-select></label></div>
           <section v-if="slot.limitType === 'rhythm_market'" class="candidate-order-settings" aria-label="候选预订单设置">
-            <small>保本和跟踪止盈在“候选与订单”顶部统一设置。</small>
+            <small>盈利达到1R自动保本；定时保本和跟踪止盈在“候选与订单”顶部设置。</small>
           </section>
 
-          <!-- 当前 tab 的限价 + 止损（止损行合并显示距离幅度百分比） -->
-          <div class="tile-quote">
+          <!-- 市价已在Quote区显示；限价保留固定委托价，止损在报价区集中显示。 -->
+          <div v-if="!['market','rhythm_market'].includes(slot.limitType) || slot.orderType === 'LMT'" class="tile-quote">
             <div class="quote-row">
               <span class="indic-label">{{ slots[i].limitType === 'ema' ? 'EMA快线 限价' : (slots[i].limitType === 'rhythm_market' && slot.orderType==='LMT' ? 'VWAP 回踩限价' : slots[i].limitType === 'channel' ? '通道边沿 限价' : (slots[i].limitType === 'retest' ? '回踩 限价' : (['market','rhythm_market'].includes(slots[i].limitType) ? '市价（约）' : '中点 限价'))) }}</span>
               <b class="accent quote-val">{{ slot.limitPx ?? '—' }}</b>
-            </div>
-            <div class="quote-row">
-              <span class="indic-label">{{ slot.manualStopMode === 'vwap_sigma' ? '止损 1分钟VWAP 1σ' : status.candidate_entry_required || ['market','rhythm_market'].includes(slot.limitType) ? '止损 5分钟2×ATR / 当前K线外' : (slot.limitType === 'retest' ? '止损 上上根K线' : ('止损 ' + atrMult + '×ATR')) }}</span>
-              <b class="stop quote-val"><span class="stop-pct-main">{{ slot.stopDistPct != null ? slot.stopDistPct + '%' : '—' }}</span><small class="stop-px-sub">{{ slot.stopPx ?? '' }}</small></b>
             </div>
           </div>
 
@@ -303,8 +337,11 @@
             </el-select>
             <el-input class="execution-instance" v-model="autoInstanceId" size="small" placeholder="实例标识" :disabled="demoMode" aria-label="执行实例标识" title="执行实例标识"></el-input>
             <el-input class="execution-symbols" v-model="autoSymbols" size="small" placeholder="标的，如 NVDA（最多5组）" aria-label="执行标的"></el-input>
-            <span class="execution-risk" title="首仓风险预算由系统配置">首仓预算 {{ riskUsd ? "$" + riskUsd : "—" }}</span>
-            <el-button size="small" type="primary" :disabled="demoMode" :loading="autoBusy" @click="startAuto">启动执行实例</el-button>
+            <el-select v-if="selectedAutoModel.manual_direction" v-model="autoDirection" size="small" style="width:100px" aria-label="启动方向" :disabled="autoBusy || demoMode">
+              <el-option label="做多" :value="1"></el-option><el-option label="做空" :value="-1"></el-option>
+            </el-select>
+            <label class="execution-risk" title="默认500美元，可降低本次新实例风险；不改已有实例">首仓风险 $<el-input-number :model-value="autoRiskSelection.requested" @change="setAutoRisk" :min="1" :max="autoRiskSelection.ceiling" :precision="2" :step="10" :disabled="autoBusy || demoMode" size="small" controls-position="right" aria-label="策略本次首仓风险金额"></el-input-number></label>
+            <el-button size="small" type="primary" :disabled="demoMode" :loading="autoBusy" @click="startAuto">{{ autoBusy ? autoQuoteStage : '启动执行实例' }}</el-button>
             <el-button size="small" class="execution-options-toggle" :aria-expanded="executionParamsOpen" aria-controls="execution-options" @click="executionParamsOpen = !executionParamsOpen">执行参数 {{ executionParamsOpen ? '▴' : '▾' }}</el-button>
             <el-button v-if="demoMode" size="small" type="warning" @click="demoMode = false">退出演示</el-button>
           </div>
@@ -313,7 +350,7 @@
             <span>{{ profileName(selectedAutoModel.execution_profile) }} · 初始止损来自 Pine · 首仓风险预算仅作用于新建仓</span>
           </div>
           <div class="execution-options" id="execution-options" v-show="executionParamsOpen">
-            <span class="scope-note">首仓预算由系统配置，各实例行显示实际生效的预算与规则。</span>
+            <span class="scope-note">首仓预算默认500美元，可在启动前下调；各实例行显示实际生效的预算与规则。</span>
           <span class="auto-params" v-if="autoModel === 'ema9_pyramid' && autoInstanceId === 'default'">
             <small class="muted">默认实例执行参数 · 修改后立即保存，作用于该引擎后续判断；各行显示实际生效值</small>
             <span class="risk-label">自动保本</span>
@@ -361,6 +398,12 @@
                   <el-button v-if="!instanceInactive(i)" size="small" class="auto-exit-btn" type="danger" plain :loading="i.state === 'CLOSING' || !!i.exit_requested_reason" :disabled="demoMode || !(i.lot_ids || []).length || i.state === 'DONE'" @click="stopAutoInstance(i, true)">退出交易组</el-button>
                 </span>
               </div>
+              <div v-if="!demoMode && !instanceInactive(i) && !instanceHasPosition(i)" v-for="quote in [autoQuoteMonitor(i)]" :key="'quote-'+i.inst_id" class="strategy-quote-strip" :class="'quote-'+quote.tone" role="status" aria-label="等待入场实时报价">
+                <span class="strategy-quote-state"><i></i>{{ quote.status }}<small>{{ quote.age }}</small></span>
+                <span>实时价 <b>{{ quote.price }}</b></span>
+                <span>回踩目标 <b>{{ quote.target }}</b></span>
+                <span :title="quote.detail">{{ quote.distanceLabel }} <b class="strategy-distance-r">{{ quote.distance }}</b><small>计划止损 {{ quote.stop }} · 1R={{ quote.risk }}</small></span>
+              </div>
               <div class="auto-risk-strip" :class="{ 'auto-recovery-warning': i.recovery_block_reason }">
                 <span>{{ autoRiskText(i) }}</span>
                 <span v-if="i.initial_r">首仓 1R = ${{ fmt2(i.initial_r) }} / 股 · 累计建仓 {{ i.entries }}/{{ instanceMaxEntries(i) || '未提供' }}</span>
@@ -398,16 +441,34 @@
               <research-review-panel :active="bottomTab === 'review'"></research-review-panel>
             </el-tab-pane>
             <el-tab-pane class="workspace-pane pane-rhythm" v-if="workspaceGroup === 'execution'" label="候选与订单" name="rhythm" lazy>
-              <market-rhythm ref="rhythmPanel" :active="bottomTab === 'rhythm'" :market="market" :td-snapshot="confirmedTd" :direction-snapshot="confirmedVwap" :now="now" :lots="lots" :positions-ready="lotsReady" :trader="traderName" :tv-sync-status="tvGridStatus+' · '+tvMarkerStatus" :ranking-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" :data-admission-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" @select="selectRhythmStock" @manage="manageRhythmPosition" @grid="syncRhythmGrid" @open="openRhythmTrade" @frame="rhythmFrame=$event">
+              <market-rhythm ref="rhythmPanel" :active="bottomTab === 'rhythm'" :opening-entry-enabled="status.opening_15m_entry_enabled===true" :market="market" :td-snapshot="confirmedTd" :direction-snapshot="confirmedVwap" :now="now" :lots="lots" :positions-ready="lotsReady" :trader="traderName" :tv-sync-status="tvGridStatus+' · '+tvMarkerStatus" :ranking-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" :data-admission-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" @select="selectRhythmStock" @manage="manageRhythmPosition" @grid="syncRhythmGrid" @open="openRhythmTrade" @frame="rhythmFrame=$event">
               <template #protection-controls>
                 <div class="candidate-protection-toolbar" aria-label="持仓退出与保护设置">
-                  <div class="intelligent-exit-control"><el-switch aria-label="智能退出仓位" :model-value="intelligentExit.enabled" :disabled="intelligentExitSaving || demoMode || status.intelligent_exit_version !== 1" active-text="智能退出仓位" @change="saveIntelligentExit('enabled',$event)"></el-switch><span class="intelligent-exit-summary">{{ intelligentExit.breakeven_minutes ?? 5 }}分钟保本</span><el-popover placement="bottom-start" :width="310" trigger="click"><template #reference><el-button link class="intelligent-exit-rules">细则</el-button></template><div class="intelligent-exit-details"><strong>全部控制台持仓</strong><p>定时保本：排除入场分钟，再数完整一分钟；浮盈时移止损至成本，成本或亏损侧市价退出。</p><div>保本时间 <el-input-number :model-value="intelligentExit.breakeven_minutes" :disabled="intelligentExitSaving || demoMode || status.intelligent_exit_version !== 1" :min="1" :max="120" :step="1" step-strictly size="small" controls-position="right" @change="saveIntelligentExit('breakeven_minutes',$event)"></el-input-number> 分钟</div><p>个股确认一分钟TD反向达3：收益≤0.3R全平，收益&gt;0.3R减半；达4余仓全平。</p><small>R按成交价到初始止损的距离；每段反向TD仅减半一次。关闭后停止新判断，已提交订单继续对账。跟踪止盈独立设置。</small></div></el-popover></div>
-                  <div><el-switch aria-label="候选跟踪止盈" :model-value="candidateProtection.trailing_enabled" :disabled="candidateProtectionSaving || demoMode || status.candidate_protection_live_version !== 1" active-text="跟踪止盈" @change="saveCandidateProtection('trailing_enabled',$event)"></el-switch><el-select :model-value="candidateProtection.trailing_source" :disabled="candidateProtectionSaving || demoMode || !candidateProtection.trailing_enabled || status.candidate_protection_live_version !== 1" size="small" @change="saveCandidateProtection('trailing_source',$event)"><el-option label="5分钟 EMA9" value="ema9_5m"></el-option><el-option label="1分钟 ST(10,3)" value="st_1m_10_3"></el-option></el-select></div>
+                  <div class="intelligent-exit-control">
+                    <el-switch aria-label="智能保本" :model-value="intelligentExit.enabled" :disabled="intelligentExitSaving || demoMode || status.intelligent_exit_version !== 2" active-text="智能保本" @change="saveIntelligentExit('enabled',$event)"></el-switch>
+                    <span class="intelligent-exit-summary">{{ intelligentExit.timed_breakeven_enabled ? (intelligentExit.breakeven_minutes ?? 5) + '分钟 / ' : '' }}10分钟兜底</span>
+                    <el-popover placement="bottom-start" :width="350" trigger="click">
+                      <template #reference><el-button link class="intelligent-exit-rules">细则</el-button></template>
+                      <div class="intelligent-exit-details">
+                        <strong>智能保本 · 全部控制台持仓</strong>
+                        <p>只把风险向0收紧，止损到成本即完成，不继续锁盈。</p>
+                        <div class="intelligent-breakeven-rule"><el-switch aria-label="时间保本" :model-value="intelligentExit.timed_breakeven_enabled" :disabled="intelligentExitSaving || demoMode || status.intelligent_exit_version !== 2" active-text="时间保本" @change="saveIntelligentExit('timed_breakeven_enabled',$event)"></el-switch><el-input-number :model-value="intelligentExit.breakeven_minutes" :disabled="intelligentExitSaving || demoMode || status.intelligent_exit_version !== 2" :min="1" :max="10" :step="1" step-strictly size="small" controls-position="right" @change="saveIntelligentExit('breakeven_minutes',$event)"></el-input-number><span>分钟</span></div>
+                        <p>排除入场分钟，数完整一分钟收盘；满十分钟的兜底按实际成交时间计时。</p>
+                        <div class="intelligent-breakeven-rule"><el-switch aria-label="初始距离跟踪" :model-value="intelligentExit.trailing_enabled" :disabled="intelligentExitSaving || demoMode || status.intelligent_exit_version !== 2" active-text="初始距离跟踪" @change="saveIntelligentExit('trailing_enabled',$event)"></el-switch></div>
+                        <p>以成交均价到初始止损的距离，跟随入场后的有利价格，只收紧、到成本封顶。只在前十分钟跟踪。</p>
+                        <strong>满十分钟强制保本</strong>
+                        <p>未保本时移原止损至成本；现价已在成本或亏损侧则市价退出，实际成交可能有亏损。</p>
+                        <small>关闭总开关停止新判断，已有保护不撤销。TD反向不再由本模块退出；下方指标跟踪止盈仍独立。</small>
+                      </div>
+                    </el-popover>
+                  </div>
+                  <div><el-switch aria-label="候选跟踪止盈" :model-value="candidateProtection.trailing_enabled" :disabled="candidateProtectionSaving || demoMode || status.candidate_protection_live_version !== 1" active-text="指标跟踪" @change="saveCandidateProtection('trailing_enabled',$event)"></el-switch><el-select :model-value="candidateProtection.trailing_source" :disabled="candidateProtectionSaving || demoMode || !candidateProtection.trailing_enabled || status.candidate_protection_live_version !== 1" size="small" @change="saveCandidateProtection('trailing_source',$event)"><el-option label="5分钟 EMA9" value="ema9_5m"></el-option><el-option label="1分钟 ST(10,3)" value="st_1m_10_3"></el-option></el-select></div>
                 </div>
               </template>
               <template #order-controls>
                 <div class="panel-title order-title">
                   <span>订单批次</span>
+                  <el-button size="small" :disabled="demoMode || status.record_cleanup_version !== 1 || !status.connected" :loading="recordCleanup.loading" @click="previewRecordCleanup">清理无仓记录</el-button>
                   <el-tag v-if="demoMode" type="warning" size="small">演示</el-tag>
                   <el-select v-model="orderSymbolFilter" size="small" clearable placeholder="全部标的" style="width:110px">
                     <el-option v-for="sym in watchlist" :key="sym" :label="sym.split(':').pop()" :value="sym"></el-option>
@@ -461,16 +522,22 @@
                         <div class="lot-price-line" :title="(row.avg_fill > 0 ? '成交均价' : '参考价') + ' · ' + entryOrderTypeText(row)"><span class="lot-price-label">开仓</span><span class="lot-price lot-entry-price">{{ row.avg_fill > 0 ? row.avg_fill.toFixed(2) : row.entry_px.toFixed(2) }}</span></div>
                         <div class="lot-price-line" :title="protectionText(row)"><span class="lot-price-label">止损</span><span class="lot-price lot-stop-price">{{ row.stop_px > 0 ? row.stop_px.toFixed(2) : '—' }}</span></div>
                       </div>
+                      <div v-if="lotHasLiveQuote(row)" v-for="quote in [manualQuoteView(row.symbol)]" :key="'quote-'+row.lot_id" class="lot-live-quote" :class="{ 'quote-stale': !quote.fresh }" aria-label="持仓实时报价">
+                        <div :title="quote.status+' · '+quote.ageText"><span>现价</span><b>{{ quote.price }}</b><i :class="quote.fresh?'quote-ready':'quote-stale'"></i></div>
+                        <div :class="{ 'quote-stale': !quote.bidFresh }"><span>Bid</span><b>{{ quote.bid }}</b></div>
+                        <div :class="{ 'quote-stale': !quote.askFresh }"><span>Ask</span><b>{{ quote.ask }}</b></div>
+                        <small :title="quote.spreadTitle">差 {{ quote.spread }} · {{ quote.spreadPct }}</small>
+                      </div>
                     </template>
                   </el-table-column>
                   <el-table-column label="操作" min-width="132" class-name="lot-col-actions">
                     <template #default="{ row }">
                       <span v-if="row.external_managed && row.state === 'ACTIVE'" class="muted">在 TWS 管理</span>
                       <div v-else class="order-primary-actions" @click.stop>
-                        <el-button v-if="row.state === 'ACTIVE'" size="small" type="success" plain :disabled="demoMode || row.breakeven_reached" @click="breakevenLot(row)">保本</el-button>
-                        <el-button v-if="row.state === 'ACTIVE'" size="small" type="danger" plain :disabled="demoMode" @click="closeLot(row)">平仓</el-button>
-                        <el-button v-if="row.state === 'ACTIVE'" size="small" type="danger" plain :disabled="demoMode || row.filled_qty <= 1" @click="closeHalf(row)">平掉一半</el-button>
-                        <el-button v-if="row.state === 'PENDING' || (status.dry_run && row.state === 'ACTIVE')" size="small" type="warning" plain :disabled="demoMode" @click="cancelLot(row)">撤单</el-button>
+                        <el-button v-if="row.state === 'ACTIVE'" size="small" type="success" plain :disabled="demoMode || row.breakeven_reached" class="order-breakeven-action" @click="breakevenLot(row)">保本</el-button>
+                        <el-button v-if="row.state === 'ACTIVE'" size="small" type="danger" plain :disabled="demoMode" class="order-close-action" @click="closeLot(row)">平仓</el-button>
+                        <el-button v-if="row.state === 'ACTIVE'" size="small" type="danger" plain :disabled="demoMode || row.filled_qty <= 1" class="order-half-action" @click="closeHalf(row)">平仓一半</el-button>
+                        <el-button v-if="row.state === 'PENDING' || (status.dry_run && row.state === 'ACTIVE')" size="small" type="warning" plain :disabled="demoMode" class="order-cancel-action" @click="cancelLot(row)">撤单</el-button>
                         <span v-if="!['ACTIVE', 'PENDING'].includes(row.state)" class="muted">{{ row.state === 'CLOSING' ? '等待退出回报' : '已结束' }}</span>
                       </div>
                     </template>
@@ -1252,12 +1319,13 @@
                 <div class="wb-heading"><b>策略与执行验证</b><span class="muted">人工选择启动时机，核对策略输出、执行决策和最终结果</span></div>
                 <details class="wb-settings" :open="!wb"><summary>回测参数 · 展开修改后重新运行</summary>
                 <fieldset class="wb-form" :disabled="wbLoading">
-                  <label>策略模型<el-select v-model="wbModel" size="small" :disabled="wbLoading"><el-option v-for="m in autoModels.filter(model => !model.local_only)" :key="m.id" :label="m.name" :value="m.id"></el-option></el-select></label>
+                  <label>策略模型<el-select v-model="wbModel" size="small" :disabled="wbLoading"><el-option v-for="m in autoModels.filter(model => !model.local_only || model.id === 'ema9_pullback')" :key="m.id" :label="m.name" :value="m.id"></el-option></el-select></label>
                   <label>标的<el-input v-model="wbSymbol" size="small" :disabled="wbLoading" placeholder="如 NVDA"></el-input></label>
                   <label>交易日 · 美东<el-date-picker v-model="wbDay" size="small" :disabled="wbLoading" type="date" value-format="YYYY-MM-DD" placeholder="默认最近已收盘交易日"></el-date-picker></label>
                   <label>人工启动时间 · 美东<el-select v-model="wbStartTime" size="small" filterable :disabled="wbLoading" aria-label="执行实例人工启动时间（美东）"><el-option v-for="hm in wbStartTimes" :key="hm" :label="hm + ' ET'" :value="hm"></el-option></el-select></label>
                   <label>模拟初始资金 $<el-input-number v-model="wbEquity" size="small" :disabled="wbLoading" :min="1" :step="10000" controls-position="right"></el-input-number></label>
-                  <label>首仓风险预算 $<el-input-number v-model="wbRiskUsd" size="small" :disabled="wbLoading" :min="1" :step="100" controls-position="right"></el-input-number></label>
+                  <label>本次回测风险 $<el-input-number v-model="wbRiskUsd" size="small" :disabled="wbLoading" :min="1" :precision="2" :step="10" controls-position="right" aria-label="回测本次风险金额"></el-input-number></label>
+                  <label v-if="wbSelectedModel.manual_direction">启动方向<el-select v-model="wbDirection" size="small" style="width:100px" :disabled="wbLoading"><el-option label="做多" :value="1"></el-option><el-option label="做空" :value="-1"></el-option></el-select></label>
                   <template v-if="wbSelectedModel.execution_profile === 'ema9_legacy_pyramid'">
                     <label>加仓解锁 R<el-input-number v-model="wbAddUnlockR" size="small" :disabled="wbLoading" :min="0.1" :step="0.5" controls-position="right"></el-input-number></label>
                     <label>自动保本<el-switch v-model="wbAutoBreakeven" :disabled="wbLoading"></el-switch></label>
@@ -1865,8 +1933,8 @@
   <script src="https://unpkg.com/element-plus@2.9.1/dist/index.full.min.js"></script>
   <script src="/static/range-distribution.js?v=13"></script>
   <script src="/static/vwap-distribution.js?v=vwap-display-grace"></script>
-<script src="/static/market-rhythm.js?v=holding-rank-v2"></script>
-  <script src="/static/research-review.js?v=1"></script>
-  <script src="/static/app.js?v=holding-rank-v2"></script>
+<script src="/static/market-rhythm.js?v=manual-user-direction-v1"></script>
+  <script src="/static/research-review.js?v=ranking-recovery-v1"></script>
+  <script src="/static/app.js?v=manual-sigma-default-v1"></script>
 </body>
 </html>

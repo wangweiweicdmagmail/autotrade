@@ -7,6 +7,7 @@ import time
 import uuid
 from console.shared import logger
 from engine.live_audit import decision_market_frame
+from engine.event_index import EventIndex
 
 
 class _BufferHandler(logging.Handler):
@@ -33,6 +34,7 @@ class _BufferHandler(logging.Handler):
 class EventsService:
     def __init__(self, context):
         self.context = context
+        self._event_index = EventIndex(context.paths.data_dir)
 
     def record_event(self, event_type: str, **data) -> None:
         """追加一条事件到当日 JSONL 日志（持久化，可回溯分析）。"""
@@ -144,34 +146,5 @@ class EventsService:
         return await asyncio.to_thread(self._read_events, event_type, limit, lot_id, order_id)
 
     def _read_events(self, event_type, limit, lot_id, order_id):
-        import glob
-        import json as _json
-
-        logs_dir = self.context.paths.data_dir
-        records = []
-        for f in sorted(glob.glob(str(logs_dir / "events-*.jsonl")), reverse=True):
-            try:
-                with open(f, encoding="utf-8") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            r = _json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(r, dict):
-                            continue
-                        if event_type is not None and r.get("type") != event_type:
-                            continue
-                        if lot_id is not None and r.get("lot_id") != lot_id:
-                            continue
-                        if order_id is not None and order_id not in (
-                            r.get("order_id"), r.get("entry_order_id"), r.get("stop_order_id"),
-                        ):
-                            continue
-                        records.append(r)
-            except Exception:
-                continue
-        records.sort(key=lambda x: x.get("ts", 0), reverse=True)
-        return records[:limit]
+        # Shared incremental metadata index: only the requested bodies are read.
+        return self._event_index.query(event_type, limit, lot_id, order_id)

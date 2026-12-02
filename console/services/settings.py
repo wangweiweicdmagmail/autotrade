@@ -48,9 +48,18 @@ class SettingsService:
     def _intelligent_exit(self) -> dict:
         value = self._settings.get('intelligent_exit')
         try:
+            if isinstance(value, dict) and type(value.get('version')) is int and value.get('version') == 1:
+                # Preserve the master choice; retire TD behavior without rewriting history.
+                old = dict(value)
+                if set(old) - {'version', 'enabled', 'breakeven_minutes'}:
+                    raise ValueError('invalid legacy intelligent exit settings')
+                minutes = old.get('breakeven_minutes', 5)
+                if type(minutes) is not int or not 1 <= minutes <= 120:
+                    raise ValueError('invalid legacy breakeven minutes')
+                value = {**old, 'version': 2, 'breakeven_minutes': min(minutes, 10)}
             return IntelligentExitOptions(**(value if value is not None else {})).dict()
         except (ValueError, TypeError):
-            return {'version': 0, 'enabled': False, 'error': '智能退出设置损坏，请重新保存'}
+            return {'version': 0, 'enabled': False, 'error': '智能保本设置损坏，请重新保存'}
 
     def _candidate_order_protection(self) -> dict:
         value = self._settings.get('candidate_order_protection')
@@ -144,13 +153,13 @@ class SettingsService:
         changed = {}
         if req.intelligent_exit is not None:
             if req.__fields_set__ != {'intelligent_exit'}:
-                raise HTTPException(400, '智能退出设置请单独提交')
+                raise HTTPException(400, '智能保本设置请单独提交')
             previous = dict(self._settings)
             self._settings['intelligent_exit'] = req.intelligent_exit.dict()
             if not self._save_settings():
                 self._settings.clear()
                 self._settings.update(previous)
-                raise HTTPException(500, '智能退出设置保存失败，原设置继续生效')
+                raise HTTPException(500, '智能保本设置保存失败，原设置继续生效')
             self.context.events.record_event('intelligent_exit_settings_updated', trader=trader,
                                             intelligent_exit=self._settings['intelligent_exit'])
             return {'ok': True, **self._settings_payload()}

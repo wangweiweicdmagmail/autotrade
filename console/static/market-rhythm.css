@@ -159,6 +159,13 @@
 .rhythm-orders .order-batch-table .lot-time>span { flex:none; color:var(--muted); }
 .rhythm-orders .order-batch-table .lot-time time { min-width:0; font-variant-numeric:tabular-nums; }
 .rhythm-orders .order-batch-table .lot-exit-price { white-space:nowrap; }
+.rhythm-orders .order-batch-table .order-primary-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; width:100%; max-width:168px; }
+.rhythm-orders .order-batch-table .order-primary-actions .el-button { width:100%; min-width:0; height:34px; margin:0; padding:0 8px; font-size:14px; font-weight:600; }
+.rhythm-orders .order-batch-table .order-breakeven-action { grid-column:1; grid-row:1; }
+.rhythm-orders .order-batch-table .order-close-action { grid-column:2; grid-row:1; }
+.rhythm-orders .order-batch-table .order-half-action { grid-column:1 / -1; grid-row:2; }
+.rhythm-orders .order-batch-table .order-cancel-action { grid-column:1 / -1; }
+.rhythm-orders .order-batch-table .order-primary-actions>.muted { grid-column:1 / -1; }
 @container candidate-orders (max-width:703px) {
   .order-batch-table .el-table__header-wrapper { display:none; }
   .order-batch-table .el-table__body { width:100%!important; }
@@ -180,3 +187,17 @@
   .order-batch-table .lot-closed-start td { border-top:0!important; }
   .order-batch-table .lot-closed-start { border-top:12px solid var(--bg); }
 }
+
+.rhythm-sort-switch { display:flex; flex:none; gap:4px; padding:2px 5px 5px; }
+.rhythm-sort-switch button { flex:1; min-width:0; border:1px solid var(--panel-border); border-radius:4px; padding:4px 2px; font-size:12px; color:var(--muted); background:transparent; cursor:pointer; white-space:nowrap; }
+.rhythm-sort-switch button.selected { border-color:var(--rhythm-blue); color:#9ac5ff; background:#273e5e; }
+
+.intelligent-breakeven-rule { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.intelligent-breakeven-rule .el-input-number { width:82px; }
+
+.rhythm-cache-status { color:#e8c369; border-left:2px solid #e8c369; line-height:1.5; }
+
+.rhythm-rank-dc .rhythm-rank-name>.rhythm-rank-td { grid-row:1; }
+.rhythm-rank-dc .rhythm-rank-name>small { grid-column:1 / -1; font-size:11px; }
+
+.rhythm-exclusion-status { color: #e8b56a; background: rgba(232,181,106,.07); white-space: normal; line-height: 1.5; overflow-wrap: anywhere; }

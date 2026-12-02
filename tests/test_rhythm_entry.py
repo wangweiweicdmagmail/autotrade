@@ -36,12 +36,12 @@ def test_rhythm_reprices_with_the_common_five_minute_market_stop(rhythm_case, di
     kw = c.place.await_args.kwargs
     assert (kw['side'], kw['limit_px'], kw['stop_px']) == (side,100,stop)
     assert kw['entry_order_type'] == 'MKT' and kw['limit_type'] == 'market'
-    assert kw['qty'] == 199 and kw['risk_usd'] == 1000
+    assert kw['qty'] == 99 and kw['risk_usd'] == 500
     assert kw['manual_entry'] is True
-    assert kw['atr_mult'] == 2
-    assert kw['signal_snapshot']['stop_source'] == 'market_2atr_outside_bar'
+    assert kw['atr_mult'] == 1
+    assert kw['signal_snapshot']['stop_source'] == 'market_1atr_outside_bar'
     assert kw['signal_snapshot']['stop_atr_interval_seconds'] == 300
-    assert kw['signal_snapshot']['stop_atr_multiple'] == 2
+    assert kw['signal_snapshot']['stop_atr_multiple'] == 1
     assert kw['signal_snapshot']['stop_atr_value'] == 2
     assert kw['signal_snapshot']['stop_bar_time'] == c.data['bar']['time']
     assert 'stop_sigma_multiple' not in kw['signal_snapshot']
@@ -80,7 +80,7 @@ def test_rhythm_preserves_common_order_manager_risk_rejection(rhythm_case):
     assert rhythm_case.place.await_count == 1
 
 
-@pytest.mark.parametrize('direction,side,stop', [(1,'long',96),(-1,'short',104)])
+@pytest.mark.parametrize('direction,side,stop', [(1,'long',98),(-1,'short',102)])
 @pytest.mark.parametrize('sigma', [.001, 200])
 def test_rhythm_uses_confirmed_five_minute_atr_independently_of_vwap_width(rhythm_case, direction, side, stop, sigma):
     c = rhythm_case
@@ -93,7 +93,7 @@ def test_rhythm_uses_confirmed_five_minute_atr_independently_of_vwap_width(rhyth
     assert c.submit(side)['ok']
     kw = c.place.await_args.kwargs
     assert kw['stop_px'] == stop and kw['qty'] == 250
-    assert kw['atr_mult'] == 2
+    assert kw['atr_mult'] == 1
     assert kw['signal_snapshot']['rhythm_entry']['stop_atr_value'] == 2
 
 
@@ -101,20 +101,20 @@ def test_legacy_rhythm_mode_cannot_reinstate_sigma_stop(rhythm_case):
     assert rhythm_case.submit(entry_mode='rhythm_sigma')['ok']
     kw = rhythm_case.place.await_args.kwargs
     assert kw['stop_px'] == 94.99
-    assert kw['signal_snapshot']['stop_source'] == 'market_2atr_outside_bar'
+    assert kw['signal_snapshot']['stop_source'] == 'market_1atr_outside_bar'
 
 
 @pytest.mark.parametrize('direction,side,stop',[(1,'long',98),(-1,'short',102)])
-def test_manual_sigma_choice_is_repriced_from_confirmed_vwap_and_1000_dollar_risk(rhythm_case,direction,side,stop):
+def test_manual_sigma_choice_is_repriced_from_confirmed_vwap_and_500_dollar_risk(rhythm_case,direction,side,stop):
     c=rhythm_case;c.frame['tracks'][0]['points'][0][10]=direction
     assert c.submit(side,manual_stop_mode='vwap_sigma')['ok']
     kw=c.place.await_args.kwargs
-    assert kw['stop_px']==stop and kw['qty']==500 and kw['risk_usd']==1000
+    assert kw['stop_px']==stop and kw['qty']==250 and kw['risk_usd']==500
     assert kw['signal_snapshot']['stop_source']=='manual_vwap_sigma'
     assert kw['signal_snapshot']['stop_sigma_value']==2
 
 
-@pytest.mark.parametrize('mode,stop',[('atr_2',94.99),('vwap_sigma',98)])
+@pytest.mark.parametrize('mode,stop',[('atr_1',94.99),('vwap_sigma',98)])
 def test_all_manual_entries_take_candidate_direction_instead_of_st(manual_market,monkeypatch,mode,stop):
     c=manual_market
     c.data['vwap_pullback_c']['direction']=-1
@@ -145,7 +145,7 @@ def test_sigma_market_stop_does_not_require_atr(manual_market):
     assert c.place.await_args.kwargs['stop_px']==98
 
 
-@pytest.mark.parametrize('mode,stop',[('atr_2',94.99),('vwap_sigma',98)])
+@pytest.mark.parametrize('mode,stop',[('atr_1',94.99),('atr_2',94.99),('vwap_sigma',98)])
 @pytest.mark.parametrize('filled',[0,1])
 def test_pending_retest_repricing_preserves_the_selected_manual_stop_policy(manual_market,monkeypatch,mode,stop,filled):
     import asyncio

@@ -132,6 +132,8 @@ def test_lot_trader_field(app, tmp_path):
                     "stop_order_id": 2, "trade": None, "stop_trade": None}
 
     class _StubRisk:
+        from execution.risk import RiskConfig
+        cfg = RiskConfig()
         def check_new_order(self, *a, **k):
             return True, ""
 

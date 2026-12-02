@@ -1,25 +1,53 @@
 //@version=6
 indicator("AutoTrade Symbol Watermark", shorttitle="AT Symbol", overlay=true, behind_chart=true)
 
-// Display-only utility: no trading signals, strategy registration or extra data subscriptions.
+// Display-only utility: TD follows the chart timeframe, with no order actions.
 int fontSize = input.int(72, "字号", minval=16, maxval=160, step=4)
-int transparency = input.int(80, "文字透明度（越大越淡）", minval=0, maxval=100)
+int transparency = input.int(50, "文字透明度（越大越淡）", minval=0, maxval=100)
 bool useThemeColor = input.bool(true, "跟随图表主题颜色")
 color customColor = input.color(color.silver, "自定义文字颜色")
 bool boldText = input.bool(true, "粗体")
 bool showExchange = input.bool(false, "显示交易所前缀")
+bool showTd = input.bool(true, "股票代码后显示图表周期 TD")
+int comparisonBars = input.int(4, "TD 比较前几根收盘价", minval=1)
+int tdTransparency = input.int(50, "显示 TD 时整段文字透明度（越大越淡）", minval=0, maxval=100)
+color tdUpColor = input.color(color.rgb(34, 197, 94), "TD 上涨颜色")
+color tdDownColor = input.color(color.rgb(242, 54, 69), "TD 下跌颜色")
+color tdNeutralColor = input.color(color.rgb(145, 145, 145), "TD 零值颜色")
+
+// Use only the chart's own closed candles, with no cross-timeframe requests.
+// Recalculate from the preceding candle so live quotes cannot add counts.
+var int tdCount = 0
+int previousCount = nz(tdCount[1], 0)
+if barstate.isconfirmed
+    if na(close) or na(close[comparisonBars])
+        tdCount := 0
+    else if close > close[comparisonBars]
+        tdCount := previousCount > 0 ? previousCount + 1 : 1
+    else if close < close[comparisonBars]
+        tdCount := previousCount < 0 ? previousCount - 1 : -1
+    else
+        tdCount := 0
+else
+    tdCount := previousCount
 
 // A table is anchored to the pane, not a bar or price: panning/zooming cannot move it.
 // Do not reset on a new day. TradingView recalculates the script when the symbol changes.
+// One cell joins the code and unsigned count with an underscore and no spacing.
 var table watermark = table.new(position.middle_center, 1, 1, bgcolor=na, frame_width=0, border_width=0)
 
 if barstate.islast
     string symbolText = showExchange ? syminfo.prefix + ":" + syminfo.ticker : syminfo.ticker
     color baseColor = useThemeColor ? chart.fg_color : customColor
-    table.cell(watermark, 0, 0, symbolText,
-         text_color=color.new(baseColor, transparency),
+    string tdText = na(tdCount) ? "—" : str.tostring(math.abs(tdCount))
+    color tdColor = tdCount > 0 ? tdUpColor : tdCount < 0 ? tdDownColor : tdNeutralColor
+    table.cell(watermark, 0, 0, symbolText + (showTd ? "_" + tdText : ""),
+         text_color=showTd ? color.new(tdColor, tdTransparency) : color.new(baseColor, transparency),
          text_size=fontSize,
          text_halign=text.align_center,
          text_valign=text.align_center,
          text_formatting=boldText ? text.format_bold : text.format_none,
          bgcolor=na)
+
+// Observation only: this numeric export does not register a model or emit orders.
+plot(tdCount, "TD_Count_Confirmed", display=display.data_window, offset=0)

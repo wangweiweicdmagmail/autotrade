@@ -36,3 +36,15 @@ float unusedAtr = na
 plot(unusedAtr, "ATR", display=display.data_window, offset=0)
 plot(breakevenSignal ? 1 : 0, "Breakeven_Signal", display=display.data_window, offset=0)
 plot(breakevenSignal ? entryPrice : na, "Breakeven_Reference", display=display.data_window, offset=0)
+
+// Minute-clocked indicator plan; Quote touch is evaluated by the execution adapter.
+plot(entryPrice, "Quote_Touch_Price", display=display.data_window, offset=0)
+plot(validLong ? 1 : 0, "Quote_Long_Ready", display=display.data_window, offset=0)
+plot(validShort ? 1 : 0, "Quote_Short_Ready", display=display.data_window, offset=0)
+// The just-closed signal candle already defines the next five-minute plan.
+plot(largeCandle ? (bullish ? 1 : -1) : 0, "Quote_Next_Direction", display=display.data_window, offset=0)
+plot(largeCandle ? level : na, "Quote_Next_Touch_Price", display=display.data_window, offset=0)
+plot(largeCandle and bullish ? math.round_to_mintick(low) : na, "Quote_Next_Long_Stop", display=display.data_window, offset=0)
+plot(largeCandle and not bullish ? math.round_to_mintick(high) : na, "Quote_Next_Short_Stop", display=display.data_window, offset=0)
+plot(largeCandle and bullish and level > low ? 1 : 0, "Quote_Next_Long_Ready", display=display.data_window, offset=0)
+plot(largeCandle and not bullish and level < high ? 1 : 0, "Quote_Next_Short_Ready", display=display.data_window, offset=0)

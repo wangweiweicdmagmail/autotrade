@@ -12,8 +12,17 @@ function loadPineModels(file = path.join(__dirname, 'pine_strategies.json')) {
   for (const model of config.strategies) {
     if (!/^[a-z][a-z0-9_]*$/.test(model.id) || ids.has(model.id)) throw new Error('Invalid/duplicate Pine model id');
     ids.add(model.id);
+    if (model.event_driven_entry !== undefined && (typeof model.event_driven_entry !== 'boolean' ||
+        model.event_driven_entry && model.id !== 'ema9_pullback' && model.quote_trigger?.version !== 1)) throw new Error('Unsupported Pine price-event model');
     if (![60, 300].includes(model.interval_seconds ?? 300)) throw new Error('Invalid Pine model timeframe');
     if (model.startup_candidate_field && !model.plots[model.startup_candidate_field]) throw new Error('Missing Pine candidate plot');
+    if (model.directional_fields) {
+      if (Object.keys(model.directional_fields).sort().join(',') !== '-1,1') throw new Error('Invalid Pine directional fields');
+      for (const fields of Object.values(model.directional_fields)) {
+        if (Object.keys(fields).sort().join(',') !== 'direction,entry_signal' ||
+            Object.values(fields).some(field => !model.plots[field])) throw new Error('Missing Pine directional plot');
+      }
+    }
     for (const key of [model.realtime_key, model.confirmed_key]) {
       if (!/^[a-z][a-z0-9_]*$/.test(key) || keys.has(key) || reserved.has(key)) throw new Error('Invalid/duplicate Pine snapshot key');
       keys.add(key);
@@ -29,6 +38,7 @@ function outputFromPeriod(model, period) {
   if (!period) return {};
   const values = { time: period.$time };
   for (const [key, plot] of Object.entries(model.plots)) {
+    if (key.startsWith('quote_') && !Object.hasOwn(period, plot)) continue;
     const value = period[plot];
     values[key] = typeof value === 'number' && Number.isFinite(value) && Math.abs(value) < 1e99 ? value : null;
   }

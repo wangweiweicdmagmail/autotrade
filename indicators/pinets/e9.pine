@@ -87,3 +87,8 @@ alertcondition(longFlip,     "转多头", "超级趋势转多")
 alertcondition(shortFlip,    "转空头", "超级趋势转空")
 alertcondition(longStopped,  "多头止损触发", "收盘价跌破多头止损线")
 alertcondition(shortStopped, "空头止损触发", "收盘价突破空头止损线")
+
+// Minute-clocked indicator plan; Quote touch is evaluated by the execution adapter.
+plot(ema9, "Quote_Touch_Price", display=display.data_window, offset=0)
+plot(isLong and longStop > 0 and longStop < ema9 ? 1 : 0, "Quote_Long_Ready", display=display.data_window, offset=0)
+plot(isShort and shortStop > ema9 ? 1 : 0, "Quote_Short_Ready", display=display.data_window, offset=0)

@@ -13,10 +13,10 @@ from .test_candidate_entry_admission import NOW,STAMP,SYM,market,frame
 from .conftest import run
 
 
-def test_current_defaults_are_regular_for_both_stock_resolutions():
-    assert config.TV_MARKET_SESSION=='regular'
+def test_current_defaults_are_extended_for_both_stock_resolutions():
+    assert config.TV_MARKET_SESSION=='extended'
     from engine.realtime_collector import RealtimeCollector
-    assert RealtimeCollector([SYM]).market_session=='regular'
+    assert RealtimeCollector([SYM]).market_session=='extended'
     config.validate_config()
 
 
@@ -38,7 +38,7 @@ def test_old_accepted_extended_score_is_retained_on_disk_but_never_reused_as_reg
 
 def test_wrong_session_cannot_be_accepted_even_with_the_new_score_model(tmp_path):
     path=tmp_path/'rhythm.json';data=raw();data['scoring']['stock_session']='extended';put(path,data)
-    state=MarketRhythmReader(path).read(now=NOW)
+    state=MarketRhythmReader(path,market_session="regular").read(now=NOW)
     assert state['status']=='waiting' and state['ranks']==[]
 
 
@@ -57,7 +57,7 @@ def test_position_candidate_can_enter_by_td_even_before_any_breakout_episode(z):
 @pytest.mark.parametrize('symbol,session',[(SYM,'regular'),('CAPITALCOM:NAS100','default')])
 def test_local_history_does_not_borrow_old_extended_cache(tmp_path,monkeypatch,symbol,session):
     from engine import local_pine_history as module
-    loader=LocalPineHistory(tmp_path/'history.sqlite3')
+    loader=LocalPineHistory(tmp_path/'history.sqlite3',market_session='regular')
     cutoff=int(datetime.fromisoformat('2026-11-20T16:00:00-05:00').timestamp())
     legacy=json.dumps({'metadata':{'session':'extended'},'bars':[]})
     loader._sql('INSERT INTO tv_5m_extended_splits VALUES(?,?,?,?)',(symbol,cutoff,600,legacy),write=True)

@@ -1,6 +1,7 @@
 """accounts application functions and owned state. No console.app dependency."""
 
 from typing import Optional
+import config
 import time
 
 
@@ -17,6 +18,8 @@ class AccountsService:
             self.context.accounts._equity_cache[
                 "daily_pnl"
             ] = await self.context.gateway.daily_pnl()
+            self.context.accounts._equity_cache['daily_realized_pnl'] = (
+                await self.context.gateway.realized_pnl() if self.context.risk_gate.cfg.daily_loss_halt_enabled else None)
             self.context.accounts._equity_cache["ts"] = time.time()
         return self.context.accounts._equity_cache
 

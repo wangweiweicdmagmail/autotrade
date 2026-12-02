@@ -384,3 +384,35 @@ def test_24h_feed_counts_default_sessions_only_for_configured_symbols():
     tick({**default_session, "resolved": "regular"}, {**default_session, "error": "series error"}, 1002)
     assert c.latest() == {}
     assert set(c.market_session_status()["unavailable"]) == {stock, index}
+
+
+def test_pipeline_lag_is_diagnosed_without_renewing_old_price():
+    c=_collector();tick=_tick(bar_time=1000)
+    tick.update(ts=1020,transport={'version':1,'sequence':1,'acknowledged':True})
+    tick['symbols']['NASDAQ:QQQ']['price_observed_at']=1001
+    c._accept_tick(tick,now=1060)
+    health=c.data_health(1060,trading=True)
+    assert health['pipeline']['lag_seconds']==40
+    assert health['content_age']==59 and health['stale']
+    assert c.latest()['NASDAQ:QQQ']['price_observed_at']==1001
+
+
+def test_display_ack_is_sent_only_after_accepting_each_sample(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    async def scenario():
+        c=_collector();reader=asyncio.StreamReader();order=[]
+        tick=_tick();tick.update(ts=1001,transport={'version':1,'sequence':7,'acknowledged':True})
+        reader.feed_data((json.dumps(tick)+'\n').encode());reader.feed_eof()
+        original=c._accept_tick
+        def accept(msg):
+            original(msg,now=1001);order.append('accepted')
+        class Writer:
+            def write(self,line):
+                assert c.latest()['NASDAQ:QQQ']['bar']['time']==1000
+                order.append(json.loads(line))
+            async def drain(self):order.append('drained')
+        monkeypatch.setattr(c,'_accept_tick',accept)
+        await c._reader_loop(SimpleNamespace(stdout=reader,stdin=Writer()))
+        assert order==['accepted',{'type':'tick_ack','sequence':7},'drained']
+    run(scenario())

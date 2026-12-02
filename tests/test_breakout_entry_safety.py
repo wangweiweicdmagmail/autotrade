@@ -56,9 +56,11 @@ def test_same_symbol_day_stays_blocked_after_terminal_and_restart(tmp_path,monke
 
 
 def test_cutoff_is_rechecked_after_awaited_risk_query(tmp_path,monkeypatch):
+    from dataclasses import replace
     clock=[T+1]
     monkeypatch.setattr('execution.order_lot.time.time',lambda:clock[0])
     mgr,gw=manager(tmp_path)
+    mgr._risk.cfg=replace(mgr._risk.cfg,daily_loss_halt_enabled=True)
     async def pnl():
         clock[0]=T+35*60  # 10:30 exactly
         return 0

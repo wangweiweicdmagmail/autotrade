@@ -44,13 +44,17 @@ class FakeLot:
 
 
 class FakeGateway:
-    def __init__(self, connected=True, enabled=True, trades=None):
+    def __init__(self, connected=True, enabled=True, trades=None, positions=None):
         self._connected = connected
         self.enabled = enabled
         self._trades = trades if trades is not None else {}
+        self._positions = {'QCOM': 100} if positions is None else positions
 
     async def trade_map(self):
         return None if self._trades is None else dict(self._trades)
+
+    async def positions(self):
+        return self._positions
 
 
 class FakeOrderMgr:
@@ -228,6 +232,52 @@ def test_naked_snapshot_incomplete_skips(app, monkeypatch):
         await app.monitoring._naked_position_check_once({})
         assert not app.notifier.active_alerts()
         assert app.order_mgr.restore_calls == []
+    run(go())
+
+
+@pytest.mark.parametrize('position', [0,-100])
+def test_flat_or_opposite_broker_position_is_a_record_issue_without_broker_writes(app,monkeypatch,position):
+    async def go():
+        lot=FakeLot(alive=False);gw=FakeGateway(positions={'QCOM':position})
+        mgr=FakeOrderMgr([lot],restore_ok=False)
+        monkeypatch.setattr(app,'gateway',gw);monkeypatch.setattr(app,'order_mgr',mgr)
+        fails={lot.lot_id:2};key=f'naked:{lot.lot_id}'
+        await app.notifier.notify(key,'critical','裸仓告警','previous')
+        for _ in range(4):await app.monitoring._naked_position_check_once(fails)
+        assert not mgr.restore_calls and not mgr.close_calls and not fails
+        assert not app.notifier.is_active(key)
+        assert not app.notifier.is_active(key+':force_closed')
+        assert app.notifier.is_active(f'record_reconcile:{lot.lot_id}')
+        assert lot.state=='ACTIVE' and lot.filled_qty==100
+        gw._positions={'QCOM':100};mgr.restore_ok=True
+        await app.monitoring._naked_position_check_once(fails)
+        assert mgr.restore_calls==[lot.lot_id]
+        assert not app.notifier.is_active(f'record_reconcile:{lot.lot_id}')
+    run(go())
+
+
+def test_unknown_broker_positions_do_not_become_flat_or_increment_naked_failures(app,monkeypatch):
+    async def go():
+        lot=FakeLot(alive=False);gw=FakeGateway();gw._positions=None
+        mgr=FakeOrderMgr([lot],restore_ok=False)
+        monkeypatch.setattr(app,'gateway',gw);monkeypatch.setattr(app,'order_mgr',mgr)
+        fails={lot.lot_id:2}
+        await app.monitoring._naked_position_check_once(fails)
+        assert fails=={lot.lot_id:2} and not mgr.restore_calls and not mgr.close_calls
+        assert not app.notifier.active_alerts()
+    run(go())
+
+
+def test_closed_or_cleaned_record_clears_its_record_alert(app,monkeypatch):
+    async def go():
+        lot=FakeLot(alive=False);gw=FakeGateway(positions={})
+        mgr=FakeOrderMgr([lot],restore_ok=False)
+        monkeypatch.setattr(app,'gateway',gw);monkeypatch.setattr(app,'order_mgr',mgr)
+        await app.monitoring._naked_position_check_once({})
+        assert app.notifier.is_active(f'record_reconcile:{lot.lot_id}')
+        lot.state='CLOSED'
+        await app.monitoring._naked_position_check_once({})
+        assert not app.notifier.active_alerts() and not mgr.close_calls and not mgr.restore_calls
     run(go())
 
 

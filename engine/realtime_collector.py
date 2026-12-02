@@ -19,12 +19,15 @@ bar_c=上一根已收盘，bar_c2=上上根已收盘，回踩单定价基准）�
 import asyncio
 import datetime as dt
 import json
+import os
 import logging
 import time
 from collections import deque
 from pathlib import Path
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
+from engine.pine_price_events import PinePriceEventStream
+from engine.quote_feed import QuoteFeed
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +48,7 @@ class RealtimeCollector:
     STARTUP_MAX_SECONDS = 180.0
     RESTART_COOLDOWN_SECONDS = 60.0
 
-    def __init__(self, symbols: List[str], *, audit=None, market_session="regular", default_session_symbols=(), ipo_watches=None, on_ipo_trade=None, credentials_path=None, research_spool=None):
+    def __init__(self, symbols: List[str], *, audit=None, market_session="extended", default_session_symbols=(), ipo_watches=None, on_ipo_trade=None, credentials_path=None, research_spool=None):
         self.audit = audit
         self.research_spool = research_spool
         self.market_session = market_session
@@ -57,6 +60,11 @@ class RealtimeCollector:
         self.ipo_trades: dict = {}
         self.ipo_status: dict = {}
         self.on_ipo_trade = on_ipo_trade
+        self.on_pine_event = None
+        self.price_events = PinePriceEventStream(self)
+        self.market_data_mode = ''
+        self.quotes = QuoteFeed(self)
+        self.latest_minute_close = 0.0
         self.credentials_path = credentials_path
         self.market_frame_id = None
         self.symbols = [s.strip() for s in symbols if s.strip()]
@@ -66,6 +74,8 @@ class RealtimeCollector:
         self._watchdog_task: Optional[asyncio.Task] = None
         self._snapshot: Dict[str, dict] = {}
         self._content_key = ""
+        self.pipeline = {}
+        self._pipeline_warned_at = 0.0
         self._last_update = 0.0          # 最后一次收到有效 tick（传输心跳）
         self._last_content_update = 0.0  # 最后一次 K 线实际变化
         self._last_launch = 0.0
@@ -107,6 +117,9 @@ class RealtimeCollector:
     async def _launch(self) -> None:
         """启动 daemon 及其专属 stdout/stderr 消费任务。"""
         self._last_launch = time.time()
+        self.pipeline = {}
+        self.price_events.clear()
+        self.quotes.clear()
         self._last_startup_progress = 0.0
         self.startup_indicators = {}
         self.startup_subscribed = 0
@@ -127,6 +140,8 @@ class RealtimeCollector:
             *(["--rhythm-cache", str(self.audit.path.parent / "market_rhythm.json")]
               if self.audit is not None else []),
             *(["--research-spool", str(self.research_spool)] if self.research_spool is not None else []),
+            stdin=asyncio.subprocess.PIPE,
+            env={**os.environ, "AUTOTRADE_TICK_ACK": "1"},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(SERVICE_DIR),
@@ -161,6 +176,8 @@ class RealtimeCollector:
         symbols = msg.get("symbols")
         if not isinstance(symbols, dict):
             return
+        if msg.get('data_mode') == 'closed_minute_v1':
+            self.market_data_mode = 'closed_minute_v1'
         sessions = msg.get("sessions")
         if isinstance(sessions, dict):
             self.market_sessions = sessions
@@ -200,31 +217,37 @@ class RealtimeCollector:
             }
         now = time.time() if now is None else now
         self._last_update = now
-        content_key = json.dumps(symbols, ensure_ascii=False, sort_keys=True,
-                                 separators=(",", ":"))
-        if content_key != self._content_key:
-            symbols = {symbol: dict(data) for symbol, data in symbols.items()}
-            for symbol, data in symbols.items():
-                previous = self._snapshot.get(symbol) or {}
-                bar = data.get("bar") or {}
-                old_bar = previous.get("bar") or {}
-                # Snapshot bars also carry Pine context. Its arrival must not
-                # make a stale market price appear newly observed.
-                changed = bool(bar) and any(
-                    bar.get(field) != old_bar.get(field)
-                    for field in ("time", "open", "high", "low", "close", "volume")
-                )
-                observation = data.get("price_observed_at")
-                if type(observation) not in (int, float) or not 0 < observation <= now:
-                    observation = None
-                if changed:
-                    self._last_content_update = max(self._last_content_update, observation or now)
-                data["price_observed_at"] = (
-                    observation if observation is not None
-                    else now if changed else previous.get("price_observed_at")
-                )
-            self._snapshot = symbols
-            self._content_key = content_key
+        # Decode once; comparing by re-encoding the full 53-symbol history on
+        # the event loop only adds latency. Price clocks still depend solely on
+        # actual OHLCV changes and the original source observation time.
+        previous_snapshot = self._snapshot
+        symbols = {symbol: dict(data) for symbol, data in symbols.items()}
+        for symbol, data in symbols.items():
+            previous = previous_snapshot.get(symbol) or {}
+            bar, old_bar = data.get("bar") or {}, previous.get("bar") or {}
+            changed = bool(bar) and any(bar.get(field) != old_bar.get(field)
+                for field in ("time", "open", "high", "low", "close", "volume"))
+            observation = data.get("price_observed_at")
+            if type(observation) not in (int, float) or not 0 < observation <= now:
+                observation = None
+            if changed:
+                self._last_content_update = max(self._last_content_update, observation or now)
+            data["price_observed_at"] = (None if data.get('data_mode') == 'closed_minute_v1' else observation if observation is not None
+                else now if changed else previous.get("price_observed_at"))
+            if data.get('data_mode') == 'closed_minute_v1':
+                stamp = data.get('minute_confirmed_at')
+                if type(stamp) in (int, float) and 0 < stamp <= now:
+                    self.latest_minute_close = max(self.latest_minute_close, stamp)
+        self._snapshot = symbols
+        source_at = msg.get("ts")
+        lag = now-source_at if type(source_at) in (int, float) and 0 < source_at <= now else None
+        self.pipeline = {"source_at": source_at, "received_at": now,
+            "lag_seconds": round(lag, 3) if lag is not None else None,
+            "transport": msg.get("transport") or {}}
+        if lag is not None and lag >= 5 and now-self._pipeline_warned_at >= 30:
+            self._pipeline_warned_at = now
+            logger.warning("行情本地接入延迟 %.1fs（daemon输出→控制台接收），并非新报价；transport=%s",
+                           lag, self.pipeline["transport"])
 
         if self.audit is not None:
             source_at = msg.get("ts")
@@ -263,6 +286,24 @@ class RealtimeCollector:
                 continue
             if msg.get("type") == "tick":
                 self._accept_tick(msg)
+                transport = msg.get("transport") or {}
+                sequence = transport.get("sequence")
+                writer = getattr(proc, "stdin", None)
+                if (transport.get("acknowledged") is True and type(sequence) is int
+                        and sequence > 0 and writer is not None):
+                    # ACK only after acceptance, never on a background pipe read.
+                    writer.write((json.dumps({"type": "tick_ack", "sequence": sequence})+"\n").encode())
+                    await writer.drain()
+                await asyncio.sleep(0)  # let execution/IB callbacks run between buffered samples
+            elif msg.get("type") in ("pine_price_event", "pine_price_reset"):
+                try:
+                    self.price_events.accept(msg)
+                except Exception:
+                    logger.exception("Pine实时触线事件接入失败")
+            elif msg.get('type') in ('quote', 'quote_reset'):
+                self.quotes.accept(msg)
+            elif msg.get('type') == 'minute_price':
+                self.quotes.accept_minute_price(msg)
             elif msg.get("type") == "startup_progress":
                 self._last_startup_progress = time.time()
                 self.startup_subscribed = msg["subscribed"]
@@ -362,7 +403,20 @@ class RealtimeCollector:
 
     def latest(self) -> Dict[str, dict]:
         """返回最新快照 {symbol: {bar, bar_c, bar_c2, ts, ts_c, fvg, fvg_c}}。"""
-        return self._snapshot
+        return self.price_events.latest(self.quotes.overlay(self._snapshot))
+
+    def _send_control(self, message):
+        writer = getattr(self._proc, 'stdin', None)
+        if writer is not None and not getattr(writer, 'is_closing', lambda: False)():
+            try:
+                writer.write((json.dumps(message)+'\n').encode())
+                return True
+            except (OSError, RuntimeError):
+                return False
+        return False
+
+    async def ensure_quote(self, symbol, owner='entry', timeout=4):
+        return await self.quotes.ensure(symbol, owner, timeout)
 
     def study_health(self) -> dict:
         """PineTS 本地指标健康度（study_health及字段名为兼容接口）。
@@ -455,7 +509,12 @@ class RealtimeCollector:
             if unavailable:
                 reasons.append("session_unavailable")
             else:
-                if content_age > self.CONTENT_STALE_SECONDS:
+                if self.market_data_mode == 'closed_minute_v1':
+                    # The expected producer cadence is now a confirmed minute,
+                    # independent of quote freshness (still checked per order).
+                    if self._elapsed(self.latest_minute_close, now) > 90:
+                        reasons.append('closed_minute_stale')
+                elif content_age > self.CONTENT_STALE_SECONDS:
                     reasons.append("content_stale")
                 if bar_age > self.BAR_STALE_SECONDS:
                     reasons.append("bar_stale")
@@ -468,6 +527,9 @@ class RealtimeCollector:
             "content_age": self._display_age(content_age),
             "transport_age": self._display_age(transport_age),
             "bar_age": self._display_age(bar_age),
+            "pipeline": dict(self.pipeline),
+            "input_contract": self.market_data_mode or 'legacy_live_bars',
+            "latest_minute_close": self.latest_minute_close or None,
             **({"confirmed_24h_symbols": tuple(
                 symbol for symbol in self._snapshot if symbol not in self.default_session_symbols
             )}
@@ -490,6 +552,7 @@ class RealtimeCollector:
     async def stop(self) -> None:
         """停止采集器。"""
         self._running = False
+        self.price_events.clear()
         if self._watchdog_task:
             self._watchdog_task.cancel()
             await asyncio.gather(self._watchdog_task, return_exceptions=True)

@@ -153,6 +153,7 @@ class ConsoleServices:
                 max_direction_positions=config.RISK_MAX_DIRECTION_POSITIONS,
                 single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY,
                 daily_loss_limit_usd=config.RISK_DAILY_LOSS_LIMIT_USD,
+                daily_loss_halt_enabled=config.RISK_DAILY_LOSS_HALT_ENABLED,
             ),
             halt_dir=self.paths.data_dir,
         )
@@ -163,6 +164,12 @@ class ConsoleServices:
             external_guard_gateway=self.external_guard_gateway,
         )
         self.order_mgr.external_adoption_enabled = not config.EXTERNAL_MANUAL_GUARD_ENABLED
+        self.order_mgr.block_losing_additions = config.RISK_BLOCK_LOSING_ADDITIONS
+        self.order_mgr.prohibit_stop_widening = config.RISK_PROHIBIT_STOP_WIDENING
+        self.order_mgr.on_risk_event = self.events.record_event
+        self.gateway.on_stop_update = self.order_mgr.stop_guard.observe
+        if self.external_guard_gateway is not None:
+            self.external_guard_gateway.on_stop_update = self.order_mgr.stop_guard.observe
         self.snapshot._ws_clients: Set[WebSocket] = set()
         self.snapshot._broadcast_task: Optional[asyncio.Task] = None
         self.monitoring._eod_task: Optional[asyncio.Task] = None
@@ -175,7 +182,9 @@ class ConsoleServices:
         self.research_archive = ResearchArchive(self.paths.data_dir / 'research')
         self.research_archive.runtime_parameters = {
             'risk': {key:getattr(config,key) for key in ('RISK_PER_TRADE_USD','RISK_MAX_TOTAL_RISK_USD',
-                'RISK_MAX_DIRECTION_RISK_USD','RISK_MAX_SYMBOL_POSITION_PCT')},
+                'RISK_MAX_DIRECTION_RISK_USD','RISK_MAX_SYMBOL_POSITION_PCT',
+                'RISK_DAILY_LOSS_LIMIT_USD','RISK_DAILY_LOSS_HALT_ENABLED',
+                'RISK_BLOCK_LOSING_ADDITIONS','RISK_PROHIBIT_STOP_WIDENING','OPENING_15M_ENTRY_ENABLED')},
             'candidate_protection': self.settings._candidate_order_protection(),
             'intelligent_exit': self.settings._intelligent_exit(),
         }
@@ -196,6 +205,7 @@ class ConsoleServices:
         )
         self.order_mgr.market_health = self.collector.data_health
         self.order_mgr.entry_admission = self.research.check_candidate_entry
+        self.order_mgr.manual_entry_admission = self.research.check_manual_entry
         self.order_mgr.candidate_protection_options = self.settings._candidate_order_protection
         self.order_mgr.intelligent_exit_options = self.settings._intelligent_exit
         self.order_mgr.intelligent_exit_market = self.collector.latest
@@ -249,7 +259,9 @@ class ConsoleServices:
             emit=lambda *a, **k: self.automatic._emit_auto(*a, **k),
             record_event=lambda *a, **k: self.events.record_event(*a, **k),
         )
-        self.strategy_runtime = StrategyRuntime(self.auto_service, require_opening_range=True)
+        self.strategy_runtime = StrategyRuntime(self.auto_service, require_opening_range=True,
+            schedule=self.tasks.start, trading_allowed=lambda: not self.system._system_stopping and self.system._is_trading_hours())
+        self.collector.on_pine_event = self.strategy_runtime.on_price_event
         self.automatic._auto_enabled: bool = False
         self.automatic._auto_task: Optional[asyncio.Task] = None
         self.automatic._auto_last_bar: dict = {}

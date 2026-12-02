@@ -10,6 +10,16 @@ service/tv_market_proxy.local.json
 # 运行日志与交易记录（含交易信号/账户数据，切勿提交）
 logs/
 
+# 本地复盘数据、订单研究报告与行情缓存；可复用研究脚本仍纳入版本控制
+exports/review-data/**
+!exports/review-data/**/
+!exports/review-data/**/*.py
+!exports/review-data/**/*.js
+!exports/review-data/**/*.cjs
+!exports/review-data/**/*.mjs
+!exports/review-data/**/*.sh
+exports/*.csv
+
 # 依赖与缓存
 node_modules/
 __pycache__/

@@ -101,7 +101,7 @@ class PrecheckService:
                 + (
                     f"，净值 ${equity:,.0f}"
                     if equity is not None
-                    else "，净值取不到（日盈亏熔断 fail-open，风控不设防）"
+                    else "，净值未就绪，新开仓暂停"
                 ),
             )
         )

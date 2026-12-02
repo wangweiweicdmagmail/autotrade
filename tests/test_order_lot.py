@@ -827,7 +827,7 @@ def test_j2_concurrent_breakeven_single_modify(tmp_path):
     run(go())
 
 
-def test_symbol_position_cap_counts_pending_and_active_across_batches(tmp_path):
+def test_position_cap_applies_per_order_and_does_not_sum_existing_batches(tmp_path):
     mgr = mk_mgr(FakeGW(fills={}), tmp_path, 'symbol_cap')
     mgr.position_equity = lambda: 10000
     active = mk_lot('active', state=ACTIVE, qty=80)
@@ -837,7 +837,9 @@ def test_symbol_position_cap_counts_pending_and_active_across_batches(tmp_path):
     attach(mgr, mk_lot('pending', qty=40, side='short', sym='NYSE:QCOM'))
     attach(mgr, mk_lot('closed', state=CLOSED, qty=10000))
     assert mgr._symbol_position_block('NASDAQ:QCOM', 40, 100) == ''
-    assert '140%' in mgr._symbol_position_block('NASDAQ:QCOM', 41, 100)
+    assert mgr._symbol_position_block('NASDAQ:QCOM', 41, 100) == ''
+    assert mgr._symbol_position_block('NASDAQ:QCOM', 140, 100) == ''
+    assert '单笔140%' in mgr._symbol_position_block('NASDAQ:QCOM', 141, 100)
     assert mgr._symbol_position_block('NASDAQ:OTHER', 140, 100) == ''
     assert mgr._symbol_position_block('NASDAQ:QCOM', 80, 100, 'pending') == ''
     mgr.position_equity = lambda: float('nan')
@@ -904,4 +906,25 @@ def test_golden_entry_limit_uses_same_direction_fill_and_pending_state(tmp_path)
         first.state = CANCELLED
         first.entry_cumulative_qty = 0
         assert "行情数据陈旧" in await submit("long")
+    run(go())
+
+
+def test_same_stock_pending_repricing_is_not_blocked_by_existing_total_position(tmp_path):
+    async def go():
+        for kind in ('midpoint', 'retest'):
+            mgr = mk_mgr(FakeGW(fills={}), tmp_path, 'per_order_'+kind)
+            mgr.position_equity = lambda: 10000
+            held = mk_lot('held', state=ACTIVE, qty=140)
+            held.filled_qty = 140
+            attach(mgr, held)
+            pending = mk_lot('pending', qty=10, limit_type=kind)
+            attach(mgr, pending)
+            if kind == 'midpoint':
+                ok, error = await mgr.reprice_midpoint_lot('pending', 101, 99, 300)
+            else:
+                ok, error = await mgr.reprice_retest_lot('pending', 101, 99, 300, new_qty=10)
+            assert ok, error
+            assert pending.entry_px == 101 and pending.stop_px == 99
+            assert mgr._gw.modify_ls_calls == [(101, 99)]
+            assert held.filled_qty == 140
     run(go())

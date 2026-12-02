@@ -16,24 +16,30 @@ function rhythmSessionState(asOf, now, rankingSession=null) {
   if(['Sat','Sun'].includes(p.weekday)||minute<570||minute>=960)return 'history';
   return now-asOf>120?'stale':'confirmed';
 }
-function rhythmEntryWindow(now){
+function rhythmEntryWindow(now,opening15mEnabled=false){
   if(!Number.isFinite(now))return false;
   const p=Object.fromEntries(rhythmSessionClock.formatToParts(new Date(now*1000)).map(p=>[p.type,p.value]));
   const minute=+p.hour*60 + +p.minute;
-  return !['Sat','Sun'].includes(p.weekday)&&minute>=585&&minute<960;
+  return !['Sat','Sun'].includes(p.weekday)&&minute>=(opening15mEnabled?570:585)&&minute<960;
 }
 const rhythmTime = t => Number.isFinite(t)&&t>0 ? rhythmTimeFormat.format(new Date(t*1000)) : '—';
 const rhythmTicker = s => (s||'').split(':').pop();
 const rhythmNumber = n => Number.isFinite(n) ? n.toFixed(2) : '—';
 const rhythmSigned = n => Number.isFinite(n) ? (n>0?'+':'')+n.toFixed(2) : '—';
 const rhythmTdState = count => count==null?'unknown':count>=3?'up':count<=-3?'down':'range';
+function rhythmConfirmationFresh(fact,now){
+  if(fact?.input_contract==='closed_minute_v1')return !!(fact.ready===true&&
+    fact.minute_confirmed_at===fact.confirmed_at&&fact.confirmation_expires_at===fact.confirmed_at+90&&
+    fact.confirmed_at<=now&&now<=fact.confirmation_expires_at);
+  return !!(fact?.ready===true&&Number.isFinite(fact.observed_at)&&fact.quote_bar_time===fact.confirmed_at
+    &&0<=now-fact.quote_bar_time&&now-fact.quote_bar_time<60
+    &&fact.quote_bar_time<=fact.observed_at&&fact.observed_at<=now&&now-fact.observed_at<=45);
+}
 function rhythmTdFact(fact,now) {
   const known=!!(fact?.version===1&&fact.source==='confirmed_minute_v1'&&fact.known===true
     &&typeof fact.id==='string'&&fact.id&&Number.isSafeInteger(fact.count)
     &&Number.isFinite(fact.bar_time)&&fact.bar_time%60===0&&fact.confirmed_at===fact.bar_time+60&&fact.confirmed_at<=now);
-  const fresh=!!(known&&fact.ready===true&&Number.isFinite(fact.observed_at)&&fact.quote_bar_time===fact.confirmed_at
-    &&0<=now-fact.quote_bar_time&&now-fact.quote_bar_time<60
-    &&fact.quote_bar_time<=fact.observed_at&&fact.observed_at<=now&&now-fact.observed_at<=45);
+  const fresh=!!(known&&rhythmConfirmationFresh(fact,now));
   return {...fact,known,ready:fresh,count:known?fact.count:null,
     reason:fresh?'':fact?.reason||'等待本标的有效的一分钟确认TD与新鲜行情'};
 }
@@ -43,9 +49,7 @@ function rhythmVwapFact(fact,now){
     &&typeof fact.id==='string'&&fact.id&&Number.isFinite(fact.close)&&fact.close>0&&Number.isFinite(fact.vwap)&&fact.vwap>0
     &&fact.direction===(fact.close>fact.vwap?1:fact.close<fact.vwap?-1:0)
     &&Number.isFinite(fact.bar_time)&&fact.bar_time%60===0&&fact.confirmed_at===fact.bar_time+60&&fact.confirmed_at<=now);
-  const ready=!!(known&&fact.ready===true&&Number.isFinite(fact.observed_at)&&fact.quote_bar_time===fact.confirmed_at
-    &&0<=now-fact.quote_bar_time&&now-fact.quote_bar_time<60
-    &&fact.quote_bar_time<=fact.observed_at&&fact.observed_at<=now&&now-fact.observed_at<=45);
+  const ready=!!(known&&rhythmConfirmationFresh(fact,now));
   return {...fact,known,ready,direction:known?fact.direction:0,
     reason:ready?'':fact?.reason||'等待个股最新收盘价、VWAP与新鲜报价'};
 }
@@ -107,8 +111,61 @@ function rhythmRankingReady(frame) {
     &&Array.isArray(c.missing)&&c.missing.length===0;
 }
 
+function rhythmSortedFrame(frame,sort='position'){
+  if(sort==='position')return frame;
+  if(!['st_consistency','dc_breakout'].includes(sort))return null;
+  const variant=frame?.sortings?.[sort],score=variant?.scoring;
+  const valid=sort==='st_consistency'?score?.model==='st_direction_count_1m_v1'&&score.atr_period===10&&score.multiplier===3:
+    ['dc_breakout_count_position_1m_v2','dc_breakout_count_position_1m_v3'].includes(score?.model)&&score.channel_length===60&&score.window_minutes===10;
+  if(!variant||!valid||!(sort==='dc_breakout'?[2,3].includes(score.version):score.version===1)||!Array.isArray(score.pending)||score.pending.length
+    ||!variant.rankings||!variant.rank_positions)return null;
+  return {...frame,...variant,ranking_sort:sort};
+}
+// Unique physical chart slots; rankings and entry admission remain independent.
+// focus uses its four stock cells (the two index cells are always fixed).
+function rhythmChartSlots(previous,candidates,heldOrder,reset=false){
+  const valid=previous?.version===1&&Array.isArray(previous.focus)&&previous.focus.length===4
+    &&Array.isArray(previous.candidates)&&previous.candidates.length===8&&Array.isArray(previous.rankOrder);
+  const unique=rows=>[...new Set(rows.filter(s=>typeof s==='string'&&s))];
+  // QQQ owns auto_trade's top-right permanently, even if QQQ itself is held.
+  const held=unique(heldOrder).filter(s=>s!=='NASDAQ:QQQ'),holding=new Set(held),eligible=unique(candidates);
+  // Keep the full candidate priority independently of holding-occupied legacy
+  // seats, otherwise a new holding could drop a top-ranked displaced candidate.
+  const rankSlots=Array(10).fill('');
+  if(valid&&!reset)previous.rankOrder.slice(0,10).forEach((s,i)=>{if(eligible.includes(s)&&!rankSlots.includes(s))rankSlots[i]=s;});
+  for(const s of eligible)if(!rankSlots.includes(s))rankSlots[rankSlots.indexOf('')]=s;
+  const ranked=rankSlots.filter(Boolean);
+  const nvdaHeld=holding.has('NASDAQ:NVDA'),otherHeld=held.filter(s=>s!=='NASDAQ:NVDA');
+  const reserveNvda=otherHeld.length<=3||nvdaHeld;
+  const focusHeld=reserveNvda?[...otherHeld.slice(0,3),...(nvdaHeld?['NASDAQ:NVDA']:[])]:held.slice(0,4);
+  const overflow=held.filter(s=>!focusHeld.includes(s)).slice(0,7);
+  const focusPool=ranked.filter(s=>s!=='NASDAQ:QQQ'&&!holding.has(s)&&(!reserveNvda||s!=='NASDAQ:NVDA'));
+  const incoming=valid&&!reset?focusPool.filter(s=>!previous.focus.includes(s)&&!previous.candidates.includes(s)):[];
+  const focusCandidates=unique([...(valid&&!reset?previous.focus.filter(s=>focusPool.includes(s)):[]),...incoming,...focusPool])
+    .slice(0,4-focusHeld.length-Number(reserveNvda&&!nvdaHeld));
+  const wantedFocus=unique([...focusHeld,...focusCandidates,...(reserveNvda?['NASDAQ:NVDA']:[])]);
+  const focus=Array(4).fill('');
+  if(reserveNvda)focus[3]='NASDAQ:NVDA';
+  if(valid)previous.focus.forEach((s,i)=>{if(!focus[i]&&wantedFocus.includes(s)&&!focus.includes(s)&&(!reset||holding.has(s)))focus[i]=s;});
+  for(const s of wantedFocus)if(!focus.includes(s))focus[focus.indexOf('')]=s;
+  const remaining=ranked.filter(s=>!focus.includes(s)&&!holding.has(s)&&s!=='NASDAQ:QQQ');
+  const otherCandidates=remaining.slice(0,7-overflow.length);
+  const wantedEight=unique([...overflow,...otherCandidates,'NASDAQ:QQQ']);
+  if(wantedEight.length<8&&!focus.includes('NASDAQ:NVDA')&&!wantedEight.includes('NASDAQ:NVDA')&&!holding.has('NASDAQ:NVDA'))
+    wantedEight.push('NASDAQ:NVDA');
+  const eight=Array(8).fill('');eight[3]='NASDAQ:QQQ';
+  if(valid)previous.candidates.forEach((s,i)=>{if(i!==3&&wantedEight.includes(s)&&!eight.includes(s)
+    &&(!reset||holding.has(s)))eight[i]=s;});
+  // Preserve the established right-to-left candidate arrangement on a full sort.
+  const cells=[7,2,6,1,5,0,4,3];
+  for(const s of wantedEight)if(!eight.includes(s))eight[cells.find(i=>!eight[i])]=s;
+  return {version:1,focus,candidates:eight,rankOrder:ranked};
+}
+
 // Presentation slots only. Raw ranks and execution admission remain independent.
-function rhythmDisplaySlots(previous, frame, positions=[], rankingView='mixed') {
+function rhythmDisplaySlots(previous, frame, positions=[], rankingView='mixed', rankingSort='position') {
+  const sorted=rhythmSortedFrame(frame,rankingSort);
+  const base=frame;frame=sorted||{...base,ranks:[],rankings:{}};
   const sourceRows=frame?.rankings?.[rankingView]??(rankingView==='mixed'?frame?.ranks:null);
   const ranked=[...(sourceRows||[])].filter(r=>r?.symbol).sort((a,b)=>a.rank-b.rank).slice(0,10);
   const held=positions.map(p=>p.symbol);
@@ -120,8 +177,8 @@ function rhythmDisplaySlots(previous, frame, positions=[], rankingView='mixed') 
   const accepted=frame?.ranking_snapshot;
   const authoritative=accepted?.version===1&&typeof accepted.id==='string'&&accepted.id
     &&accepted.as_of===frame.as_of&&accepted.day===day;
-  const changedView=valid&&(previous.rankingView||'mixed')!==rankingView;
-  const ready=rhythmRankingReady(frame)&&Array.isArray(sourceRows);
+  const changedView=valid&&((previous.rankingView||'mixed')!==rankingView||(previous.rankingSort||'position')!==rankingSort);
+  const ready=!!sorted&&rhythmRankingReady(frame)&&Array.isArray(sourceRows);
   if(changedView&&!ready)return previous;
   const accept=ready&&(changedView||(authoritative
     ? !valid||previous.candidateSnapshotId!==accepted.id
@@ -154,7 +211,9 @@ function rhythmDisplaySlots(previous, frame, positions=[], rankingView='mixed') 
     order=slots.filter(Boolean);
   }
   const candidateSnapshotId=accept&&authoritative?accepted.id:valid?previous.candidateSnapshotId??null:null;
-  return {version:2,day,bucket,rankingView,order,heldOrder,referenceSlots,candidates:eligible,candidateAsOf,candidateSnapshotId,candidateRows};
+  const chartSlots=rhythmChartSlots(valid?previous.chartSlots:null,eligible,heldOrder,
+    !valid||changedView||previous.bucket!==bucket);
+  return {version:2,day,bucket,rankingView,rankingSort,order,heldOrder,referenceSlots,chartSlots,candidates:eligible,candidateAsOf,candidateSnapshotId,candidateRows};
 }
 
 function rhythmConfirmedTd(track,time) {
@@ -188,8 +247,9 @@ function rhythmTradePreview(frame,symbol,data,now,stopForSide,entryReference=nul
   const atr=Number.isFinite(rawAtr)&&rawAtr>0?rawAtr:null;
   const reference=entryReference??close;
   const stop=side&&typeof stopForSide==='function'?stopForSide(side,atr):null;
+  const maxPriceAge=data?.manual_reference?.policy==='manual_recent_price_60s_v1'?60:45;
   const ready=!!(aligned&&side&&Number.isFinite(pointTime)&&Number.isFinite(stop)&&Number.isFinite(close)&&close>0
-    &&now>=pointTime+60&&now-pointTime-60<=120&&Number.isFinite(observed)&&now>=observed&&now-observed<=45
+    &&now>=pointTime+60&&now-pointTime-60<=120&&Number.isFinite(observed)&&now>=observed&&now-observed<=maxPriceAge
     &&Number.isFinite(time)&&time<=now&&now<time+300&&Number.isFinite(reference)&&reference>0&&stop>0&&(side==='long'?stop<reference:stop>reference)
     &&rhythmSessionState(pointTime+60,now)!=='history');
   const blockReason=ready?'':!Number.isFinite(pointTime)?'等待候选轨道':admission&&!frame.ready?frame.reason:rhythmSessionState(pointTime+60,now)==='history'
@@ -303,9 +363,9 @@ const RhythmTrack = {
 };
 
 const MarketRhythm = {
-  components:{RhythmTrack},props:{active:Boolean,tvSyncStatus:String,market:Object,directionSnapshot:{type:Object,default:()=>({version:0,rows:{}})},tdSnapshot:{type:Object,default:()=>({version:0,rows:{}})},now:Number,lots:Array,trader:String,
+  components:{RhythmTrack},props:{active:Boolean,openingEntryEnabled:{type:Boolean,default:false},tvSyncStatus:String,market:Object,directionSnapshot:{type:Object,default:()=>({version:0,rows:{}})},tdSnapshot:{type:Object,default:()=>({version:0,rows:{}})},now:Number,lots:Array,trader:String,
     positionsReady:{type:Boolean,default:true},rankingSnapshotId:{type:String,default:''}},emits:['select','open','manage','frame','grid'],
-  data:()=>({frame:null,error:'',loading:false,selected:'',view:'price',rankingView:'mixed',windowMinutes:390,focus:null,locked:false,clockNow:Date.now()/1000,displayState:null}),
+  data:()=>({frame:null,error:'',loading:false,selected:'',view:'price',rankingView:'mixed',rankingSort:'position',windowMinutes:390,focus:null,locked:false,clockNow:Date.now()/1000,displayState:null}),
   mounted(){this.requestId=0;this.loadDisplay();if(this.active)this.start();},
   beforeUnmount(){this.stop();},
   watch:{active(value){if(value){this.start();this.publishGrid();}else this.stop();},
@@ -314,6 +374,7 @@ const MarketRhythm = {
     },
     gridKey(){this.publishGrid();},
     rankingView(){this.reconcileDisplay();},
+    rankingSort(){this.reconcileDisplay();},
     positionKey(){this.reconcileDisplay();},
     positionsReady(){this.reconcileDisplay();},
     trader(){this.loadDisplay();this.reconcileDisplay();}},
@@ -321,13 +382,37 @@ const MarketRhythm = {
     sourceTracks(){return Object.fromEntries([...(this.frame?.tracks||[]),...(this.frame?.watch_tracks||[]),...(this.frame?.ranking_tracks||[])].filter(t=>t.symbol).map(t=>[t.symbol,t]));},
     positions(){return rhythmPositions(this.lots||[],[...(this.frame?.symbols||[]),...(this.frame?.ranks||[]).map(r=>r.symbol),...Object.keys(this.market||{})]);},
     positionKey(){return this.positions.map(p=>p.symbol).join(',');},
-    positionOverflow(){return Math.max(0,this.positions.length-12);},
-    rankingPending(){return !!this.frame&&(this.frame.batch_progress?.waiting||!rhythmRankingReady(this.frame));},
+    positionOverflow(){return Math.max(0,this.positions.filter(p=>p.symbol!=='NASDAQ:QQQ').length-11);},
+    rankingPending(){return !!this.frame&&(this.frame.batch_progress?.waiting||!rhythmRankingReady(this.frame)||!rhythmSortedFrame(this.frame,this.rankingSort||'position'));},
+    dcRankingAvailable(){return !!rhythmSortedFrame(this.frame,'dc_breakout');},
     rankingProgress(){return this.frame?.batch_progress?.coverage||this.frame?.coverage||{};},
+    exclusionLabel(){
+      const cohort=this.frame?.ranking_cohort;
+      if(!cohort?.excluded?.length)return '';
+      return '已排除缺数 '+cohort.excluded.map(r=>this.ticker(r.symbol)+'（缺'+r.missing_minutes.length+'根）').join('、')
+        +' · '+cohort.eligible.length+'只有效股票同批更新';
+    },
+    cacheLabel(){
+      if(!this.frame?.cache_display?.active)return '';
+      return '缓存 '+this.frame.day+' '+rhythmTime(this.frame.as_of)+' ET'
+        +(this.frame.cache_display.display_only?' · 仅供查看':' · 正在恢复');
+    },
+    repairLabel(){
+      const recovery=this.frame?.batch_progress?.minute_repair;
+      if(recovery?.cache_error)return '分钟补齐缓存异常：'+recovery.cache_error;
+      const excluded=new Set((this.frame?.ranking_cohort?.excluded||[]).map(r=>r.symbol));
+      const eligible=this.frame?.ranking_cohort?.eligible;
+      const pending=(recovery?.pending||[]).filter(r=>!excluded.has(r.symbol)&&(!eligible||eligible.includes(r.symbol)));
+      if(!pending.length)return '';
+      return '分钟补齐 '+(recovery.active?'进行中':'待处理')+' · '
+        +pending.slice(0,4).map(r=>this.ticker(r.symbol)+' '+r.missing+'根'+(r.state==='exhausted'?'（重试已达上限）':'')).join('、');
+    },
     visibleRankingRows(){return this.rankingRows;},
-    entryWindowOpen(){return rhythmEntryWindow(this.now??this.clockNow);},
+    entryWindowOpen(){return rhythmEntryWindow(this.now??this.clockNow,this.openingEntryEnabled===true);},
     benchmarkRows(){
       return ['CAPITALCOM:NAS100','CAPITALCOM:SPX500'].map(symbol=>{
+        const dc=this.sourceTracks?.[symbol]?.dc_breakout;
+        const heldDc=this.rankingSort==='dc_breakout'&&dc?.ready===1&&dc.time===this.frame.as_of-60?{dc_position:dc.position,dc_position_strength:dc.direction*dc.position,dc_direction:dc.direction,dc_count:dc.direction===1?dc.up_count:dc.direction===-1?dc.down_count:0,dc_up_count:dc.up_count,dc_down_count:dc.down_count,dc_run:dc.direction===1?dc.up_run:dc.direction===-1?dc.down_run:0,dc_first_at:dc.direction===1?dc.first_up:dc.first_down,dc_last_at:dc.direction===1?dc.last_up:dc.last_down,dc_upper:dc.upper,dc_lower:dc.lower}:{};
         const fact=this.liveTd(symbol),td=fact.count;
         return {symbol,tdCount:td,tdState:rhythmTdState(td),tdLabel:td==null?'TD —':'TD '+(td>0?'+':'')+td,
           confirmedAt:fact.known?fact.confirmed_at:null,
@@ -347,10 +432,11 @@ const MarketRhythm = {
     });},
     rankingRows(){
       if(this.positionsReady===false)return [];
-      const candidates=[...(this.frame?((this.frame.rankings||{})[this.rankingView||'mixed']||this.displayState?.candidateRows||[]):[])].sort((a,b)=>a.rank-b.rank);
+      const sorted=rhythmSortedFrame(this.frame,this.rankingSort||'position');
+      const candidates=[...(sorted?((sorted.rankings||{})[this.rankingView||'mixed']||this.displayState?.candidateRows||[]):[])].sort((a,b)=>a.rank-b.rank);
       const positions=this.positions||[],held=new Map(positions.map(p=>[p.symbol,p]));
       const bySymbol=new Map(candidates.map(r=>[r.symbol,r]));
-      const view=this.rankingView||'mixed',byView=this.frame?.rank_positions||{};
+      const view=this.rankingView||'mixed',byView=sorted?.rank_positions||{};
       const actualRank=symbol=>bySymbol.get(symbol)?.rank??byView[view]?.[symbol]??null;
       const pinned=positions.map(p=>p.symbol).sort((a,b)=>
         Number(b===this.selected)-Number(a===this.selected)
@@ -358,19 +444,26 @@ const MarketRhythm = {
       const order=[...pinned,...candidates.map(r=>r.symbol).filter(s=>!held.has(s))];
       return order.map(symbol=>{
         const raw=bySymbol.get(symbol),position=held.get(symbol),seat=this.rows.find(r=>r.symbol===symbol);
+        const st=this.sourceTracks?.[symbol]?.st_consistency;
+        const heldSt=this.rankingSort==='st_consistency'&&st?.ready===1&&st.time===this.frame.as_of-60?{st_count:st.signed_count,streak_start:st.streak_start}:{};
+        const dc=this.sourceTracks?.[symbol]?.dc_breakout;
+        const heldDc=this.rankingSort==='dc_breakout'&&dc?.ready===1&&dc.time===this.frame.as_of-60?{dc_position:dc.position,dc_position_strength:dc.direction*dc.position,dc_direction:dc.direction,dc_count:dc.direction===1?dc.up_count:dc.direction===-1?dc.down_count:0,dc_up_count:dc.up_count,dc_down_count:dc.down_count,dc_run:dc.direction===1?dc.up_run:dc.direction===-1?dc.down_run:0,dc_first_at:dc.direction===1?dc.first_up:dc.first_down,dc_last_at:dc.direction===1?dc.last_up:dc.last_down,dc_upper:dc.upper,dc_lower:dc.lower}:{};
         const fact=this.liveTd(symbol),td=fact.count,direction=position?(position.side==='long'?1:position.side==='short'?-1:0):raw?.direction_sign;
         const referenceSlot=(this.displayState?.referenceSlots||[]).indexOf(symbol);
         const entry=this.liveDirection(symbol);
-        const rank=actualRank(symbol), mixedRank=byView.mixed?.[symbol]??this.frame?.ranks?.find(r=>r.symbol===symbol)?.rank??null;
-        return {...raw,symbol,rank,mixedRank,candidateRank:raw?.rank??null,gridSeat:seat?.rank??null,referenceSlot,
+        const rank=actualRank(symbol), mixedRank=byView.mixed?.[symbol]??sorted?.ranks?.find(r=>r.symbol===symbol)?.rank??null;
+        return {...heldSt,...heldDc,...raw,symbol,rank,mixedRank,candidateRank:raw?.rank??null,gridSeat:seat?.rank??null,referenceSlot,
           isHeld:!!position,position,direction_sign:direction,entryDirection:entry.known?entry.direction:0,entryReason:entry.reason,tdCount:td,tdState:rhythmTdState(td),
           tdLabel:td==null?'TD —':'TD '+(td>0?'+':'')+td,tdTitle:this.tdTitle(fact)};
       });
     },
-    // Visual row order on TV: display slots 9/7/5/3 above 10/8/6/4.
-    tvSymbols(){return [9,7,5,3,10,8,6,4].map(rank=>this.rows.find(r=>r.rank===rank)?.symbol||'');},
-    focusSymbols(){return [this.rows.find(r=>r.rank===1)?.symbol||'','CAPITALCOM:NAS100','CAPITALCOM:SPX500',
-      this.rows.find(r=>r.rank===2)?.symbol||'',this.displayState?.referenceSlots?.[0]||'NASDAQ:QQQ',
+    tvSymbols(){if(this.displayState?.chartSlots?.version===1)return this.displayState.chartSlots.candidates;
+      return [9,7,5,null,10,8,6,4].map(rank=>rank===null
+      ?this.displayState?.referenceSlots?.[0]||'NASDAQ:QQQ':this.rows.find(r=>r.rank===rank)?.symbol||'');},
+    focusSymbols(){const slots=this.displayState?.chartSlots?.version===1?this.displayState.chartSlots.focus:null;
+      if(slots)return [slots[0],'CAPITALCOM:NAS100','CAPITALCOM:SPX500',slots[1],slots[2],slots[3]];
+      return [this.rows.find(r=>r.rank===1)?.symbol||'','CAPITALCOM:NAS100','CAPITALCOM:SPX500',
+      this.rows.find(r=>r.rank===2)?.symbol||'',this.rows.find(r=>r.rank===3)?.symbol||'',
       this.displayState?.referenceSlots?.[1]||'NASDAQ:NVDA'];},
     gridKey(){return [...this.tvSymbols,...this.focusSymbols].join(',');},
     tracks(){
@@ -413,7 +506,7 @@ const MarketRhythm = {
     },
     reconcileDisplay(){
       if(!this.frame||this.positionsReady===false)return;
-      const next=rhythmDisplaySlots(this.displayState,this.frame,this.positions,this.rankingView);
+      const next=rhythmDisplaySlots(this.displayState,this.frame,this.positions,this.rankingView,this.rankingSort||'position');
       if(JSON.stringify(next)===JSON.stringify(this.displayState))return;
       this.displayState=next;
       try{localStorage.setItem('rhythm_display_v2:'+(this.trader||'master'),JSON.stringify(next));}catch{}
@@ -432,7 +525,7 @@ const MarketRhythm = {
         if(!response.ok)throw new Error('联动行情读取失败（'+response.status+'）');
         const frame=await response.json();if(id!==this.requestId)return;
         this.clockNow=Date.now()/1000;
-        if(frame.status!=='ready'){this.error=frame.message||'等待联动行情';return;}
+        if(!['ready','cached'].includes(frame.status)){this.error=frame.message||'等待联动行情';return;}
         if(frame.scoring?.model!=='opening15_midpoint_v7'||frame.scoring.version!==7){
           this.error='榜单版本未更新，请重启控制台加载小区间排名';return;
         }
@@ -456,14 +549,22 @@ const MarketRhythm = {
     },
     choose(symbol){
       if(!symbol)return;
-      this.selected=symbol;this.$emit('select',symbol,{view:this.rankingView||'mixed'});this.refresh(true);
+      this.selected=symbol;this.$emit('select',symbol,{view:this.rankingView||'mixed',sort:this.rankingSort||'position'});this.refresh(true);
     },
     selectPanel(index,symbol){
       if(symbol){this.selected=symbol;this.$emit('select',symbol);}
     },
-    rankLocation(rank){return rank<=2?'TV六格左'+(rank===1?'上':'下'):'TV第'+(6-Math.ceil(rank/2))+'列'+(rank%2?'上':'下');},
+    rankLocation(rank){return rank<=2?'TV六格左'+(rank===1?'上':'下'):rank===3?'TV六格下中':'TV第'+(6-Math.ceil(rank/2))+'列'+(rank%2?'上':'下');},
     gridLocation(row){const locations=[];
-      if(row.referenceSlot===0||row.referenceSlot===1)locations.push('TV六格下'+(row.referenceSlot===0?'中':'右')+' · 持仓');
+      const slots=this.displayState?.chartSlots;
+      if(slots?.version===1){
+        const focus=slots.focus.indexOf(row.symbol),eight=slots.candidates.indexOf(row.symbol);
+        if(focus>=0)return 'TV六格'+['左上','左下','下中','下右'][focus]+(row.isHeld?' · 持仓':'');
+        if(eight>=0)return 'TV八格第'+(eight+1)+'格'+(row.isHeld?' · 持仓':'');
+        return '未分配TV席位';
+      }
+      if(row.referenceSlot===0)locations.push('TV八格右上 · 持仓');
+      if(row.referenceSlot===1)locations.push('TV六格下右 · 持仓');
       if(row.gridSeat)locations.push(this.rankLocation(row.gridSeat));
       else if(row.gridSeat===undefined&&row.rank)locations.push(this.rankLocation(row.rank));
       return locations.join(' / ')||'未分配TV席位';},
@@ -471,15 +572,27 @@ const MarketRhythm = {
       if(row?.rankingType==='td')return; // Retired client-side board source.
       if(row?.isHeld){this.manageRank(row);return;}
       if(!row?.symbol||![1,-1].includes(row.direction_sign))return;
-      this.selected=row.symbol;this.$emit('select',row.symbol,{view:this.rankingView||'mixed'});
-      this.$emit('open',{symbol:row.symbol,frame:this.frame,view:this.rankingView||'mixed'});
+      this.selected=row.symbol;this.$emit('select',row.symbol,{view:this.rankingView||'mixed',sort:this.rankingSort||'position'});
+      this.$emit('open',{symbol:row.symbol,frame:this.frame,view:this.rankingView||'mixed',sort:this.rankingSort||'position'});
     },
     manageRank(row){if(row?.symbol){this.selected=row.symbol;this.$emit('select',row.symbol);this.$emit('manage',row.symbol);}},
     rowDescription(row){
+      if(Number.isSafeInteger(row.dc_count))return (row.isHeld?row.position.qty+'股 · ':'')+'DC最近10分钟突破 '+row.dc_count+'次 · 位置'+this.signed(row.dc_position);
+      if(Number.isSafeInteger(row.st_count))return (row.isHeld?row.position.qty+'股 · ':'')+'ST同向 '+Math.abs(row.st_count)+'分钟';
       const rank=row.candidateRank?'强度#'+row.candidateRank:'未入候选';
       if(Number.isFinite(row.opening_position))return (row.isHeld?row.position.qty+'股 · ':'')+'位置 '+this.signed(row.opening_position)+' · '+(row.entryDirection===1?'VWAP方向多':row.entryDirection===-1?'VWAP方向空':'卡片中核对方向');
       return row.isHeld?row.position.qty+'股 · '+rank:rank+' · '+(row.score_parts?.position!=null?this.number(row.score)+'分 · ':'')+(Number.isFinite(row.z)?this.signed(row.z)+'σ':this.phase(row.phase));},
     scoreDescription(row){
+      if(Number.isSafeInteger(row.dc_count))return '一分钟DC（60）· 最近10分钟上沿抬高 '+row.dc_up_count+'次 / 下沿降低 '+row.dc_down_count+'次\n'
+        +'当前连续突破 '+row.dc_run+'根 · 首次 '+this.clock(row.dc_first_at)+' / 最近 '+this.clock(row.dc_last_at)+' ET（K线开盘时刻）\n'
+        +'通道 '+this.number(row.dc_lower)+'–'+this.number(row.dc_upper)+'\n'
+        +'DC相对位置 '+this.signed(row.dc_position)+'（中点0、上沿+1、下沿−1）\n'
+        +'突破次数优先，同次数按方向对应的相对位置；仅确认分钟，每分钟最多一次\n'
+        +'按DC方向开仓；零次突破按区间位置补位\n'+this.gridLocation(row);
+      if(Number.isSafeInteger(row.st_count))return '一分钟ST（10，3）连续同向 '+Math.abs(row.st_count)+'根已收盘K线\n'
+        +'当日09:30重新计数，转向从1开始；'+(row.st_count>0?'多头 +':'空头 ')+row.st_count+'\n'
+        +'本段开始 '+this.clock(row.streak_start)+' ET · 按同向根数排名，同值按代码排序\n'
+        +'排序方向仅用于候选分类，开仓仍按最新收盘价／VWAP\n'+this.gridLocation(row);
       if(Number.isFinite(row.opening_position))return '归一位置 '+this.signed(row.opening_position)+'个小区间半宽\n'
         +'(1分钟close − 小区间中点) / 区间半宽\n'
         +'开盘 '+this.number(row.day_open)+' · 区间 '+this.number(row.opening_low)+'–'+this.number(row.opening_high)+'\n'
@@ -496,8 +609,8 @@ const MarketRhythm = {
     },
     publishGrid(force=false){
       const view=this.rankingView||'mixed',state=this.displayState;
-      if(!this.active||!this.frame||this.positionsReady===false||!state||(state.rankingView||'mixed')!==view)return;
-      const completeView=state.candidateSnapshotId&&Array.isArray(this.frame.rankings?.[view]);
+      if(!this.active||!this.frame||this.frame.status==='cached'||this.positionsReady===false||!state||(state.rankingView||'mixed')!==view||(state.rankingSort||'position')!==(this.rankingSort||'position'))return;
+      const completeView=state.candidateSnapshotId&&Array.isArray(rhythmSortedFrame(this.frame,this.rankingSort||'position')?.rankings?.[view]);
       // TV always expects a full layout. Benchmark charts replace unused candidate seats.
       const fill=symbols=>completeView
         ?symbols.map((symbol,i)=>symbol||this.focusSymbols[1+(i%2)])
@@ -510,7 +623,7 @@ const MarketRhythm = {
     eventFocus(time){this.locked=true;this.focus=time;},
 
   },
-  template:`<div class="market-rhythm rhythm-native" aria-label="前十候选与订单批次工作台" :data-ranking-snapshot-id="displayState?.candidateSnapshotId || ''" :data-ranking-as-of="displayState?.candidateAsOf || ''">
+  template:`<div class="market-rhythm rhythm-native" aria-label="前十候选与订单批次工作台" :data-ranking-snapshot-id="displayState?.candidateSnapshotId || ''" :data-ranking-as-of="displayState?.candidateAsOf || ''" :data-ranking-sort="rankingSort">
     <div class="rhythm-board">
       <aside class="rhythm-ranking" aria-label="固定指数与每分钟候选排名">
         <header class="rhythm-ranking-tools">
@@ -518,15 +631,21 @@ const MarketRhythm = {
         <div class="rhythm-view-switch" role="group" aria-label="候选方向筛选"><button v-for="option in [{value:'mixed',label:'混合'},{value:'long',label:'只看多头'},{value:'short',label:'只看空头'}]" :key="option.value" type="button" :aria-pressed="rankingView===option.value" :class="{selected:rankingView===option.value}" @click="rankingView=option.value">{{ option.label }}</button></div>
         <button type="button" class="rhythm-refresh" title="刷新数据" aria-label="刷新数据" @click="refresh(true)">↻</button>
         </header>
+        <div class="rhythm-sort-switch" role="group" aria-label="趋势排序算法"><button v-for="option in [{value:'position',label:'小区间位置'},{value:'st_consistency',label:'1分钟ST同向'},{value:'dc_breakout',label:'DC持续突破'}]" :key="option.value" type="button" :aria-pressed="rankingSort===option.value" :class="{selected:rankingSort===option.value}" @click="rankingSort=option.value">{{ option.label }}</button></div>
+        <div v-if="rankingSort==='st_consistency'&&!frame?.sortings?.st_consistency" class="rhythm-message rhythm-compact-status" role="status">等待ST（10，3）计数，需加载新版行情</div>
+        <div v-if="rankingSort==='dc_breakout'&&!dcRankingAvailable" class="rhythm-message rhythm-compact-status" role="status">等待DC（60）突破次数与位置排序，需加载新版行情</div>
+        <div v-if="cacheLabel" class="rhythm-message rhythm-cache-status" role="status" :title="frame?.cache_display?.reason">{{ cacheLabel }}</div>
+        <div v-if="exclusionLabel" class="rhythm-message rhythm-exclusion-status" role="status" :title="exclusionLabel">{{ exclusionLabel }}</div>
+        <div v-if="repairLabel" class="rhythm-message rhythm-compact-status" role="status">{{ repairLabel }}</div>
         <div v-if="error" class="rhythm-message rhythm-compact-status" role="status" :title="error">{{ error }}</div>
-        <div v-else-if="rankingPending" class="rhythm-message rhythm-compact-status" role="status" :title="frame?.batch_progress?.message || '保留上批榜单与宫格'">待齐 {{ rankingProgress.aligned || 0 }}/{{ rankingProgress.total || '—' }}</div>
+        <div v-else-if="rankingPending" class="rhythm-message rhythm-compact-status" role="status" :title="frame?.batch_progress?.message || '保留上批榜单与宫格'">待齐 {{ rankingProgress.aligned || 0 }}/{{ rankingProgress.total || '—' }} · {{ frame?.batch_progress?.message }}</div>
         <div v-else-if="frame && ['premarket','history','stale'].includes(sessionState)" class="rhythm-message rhythm-compact-status" role="status">{{ sessionState==='premarket'?'盘前观察':sessionState==='history'?'历史榜单':'榜单滞后' }}</div>
         <div class="rhythm-benchmarks" role="list" aria-label="固定大盘指数TD"><div v-for="row in benchmarkRows" :key="row.symbol" class="rhythm-benchmark-row" role="listitem" :data-symbol="row.symbol" :title="row.tdTitle">
           <span class="rhythm-benchmark-kind">指</span><b>{{ ticker(row.symbol) }}</b><time>{{ row.confirmedAt ? clock(row.confirmedAt)+' ET' : '待确认' }}</time><span class="rhythm-rank-td" :class="'rhythm-td-'+row.tdState">{{ row.tdLabel }}</span>
         </div></div>
         <div v-if="positionOverflow" class="rhythm-message rhythm-compact-status" role="status">TV 未放入 {{ positionOverflow }} 只持仓</div>
-        <div v-if="visibleRankingRows.length" class="rhythm-rank-list" role="list"><div v-for="row in visibleRankingRows" :key="row.symbol" class="rhythm-rank-row" role="listitem" :class="[row.direction_sign===1?'rhythm-long':row.direction_sign===-1?'rhythm-short':'',{'rhythm-rank-selected':selected===row.symbol,'rhythm-held':row.isHeld}]">
-          <button type="button" class="rhythm-rank-pick" :aria-label="'选中'+ticker(row.symbol)" :aria-pressed="selected===row.symbol" @click="choose(row.symbol)" :title="scoreDescription(row)+' · '+rowDescription(row)"><span class="rhythm-rank" :class="{'rhythm-rank-out':row.isHeld&&(row.rank||row.mixedRank)>10}" :title="rankTitle(row)">{{ row.rank || (row.mixedRank ? '混'+row.mixedRank : '—') }}</span><span><b class="rhythm-rank-name"><span>{{ ticker(row.symbol) }} <i>{{ row.isHeld ? (row.position.side==='long'?'持多':row.position.side==='short'?'持空':'持仓') : row.direction_sign===1?'多':row.direction_sign===-1?'空':row.tdCount==null?'待确认':'中性' }}</i></span><small v-if="Number.isFinite(row.opening_position)" :title="scoreDescription(row)">{{ signed(row.opening_position) }}</small><span class="rhythm-rank-td" :class="'rhythm-td-'+row.tdState" :title="row.tdTitle">{{ row.tdLabel }}</span></b></span></button>
+        <div v-if="visibleRankingRows.length" class="rhythm-rank-list" role="list"><div v-for="row in visibleRankingRows" :key="row.symbol" class="rhythm-rank-row" role="listitem" :class="[row.direction_sign===1?'rhythm-long':row.direction_sign===-1?'rhythm-short':'',{'rhythm-rank-selected':selected===row.symbol,'rhythm-held':row.isHeld,'rhythm-rank-dc':Number.isSafeInteger(row.dc_count)}]">
+          <button type="button" class="rhythm-rank-pick" :aria-label="'选中'+ticker(row.symbol)" :aria-pressed="selected===row.symbol" @click="choose(row.symbol)" :title="scoreDescription(row)+' · '+rowDescription(row)"><span class="rhythm-rank" :class="{'rhythm-rank-out':row.isHeld&&(row.rank||row.mixedRank)>10}" :title="rankTitle(row)">{{ row.rank || (row.mixedRank ? '混'+row.mixedRank : '—') }}</span><span><b class="rhythm-rank-name"><span>{{ ticker(row.symbol) }} <i>{{ row.isHeld ? (row.position.side==='long'?'持多':row.position.side==='short'?'持空':'持仓') : row.direction_sign===1?'多':row.direction_sign===-1?'空':row.tdCount==null?'待确认':'中性' }}</i></span><small v-if="Number.isSafeInteger(row.dc_count)" :title="scoreDescription(row)">DC {{ row.dc_count }}/10 · 位{{ signed(row.dc_position) }}{{ row.dc_count === 0 ? ' · 补位' : '' }}</small><small v-else-if="Number.isSafeInteger(row.st_count)" :title="scoreDescription(row)">ST {{ row.st_count>0?'+':'' }}{{ row.st_count }}根</small><small v-else-if="Number.isFinite(row.opening_position)" :title="scoreDescription(row)">{{ signed(row.opening_position) }}</small><span class="rhythm-rank-td" :class="'rhythm-td-'+row.tdState" :title="row.tdTitle">{{ row.tdLabel }}</span></b></span></button>
           <button type="button" class="rhythm-open-order" :class="!row.isHeld ? (row.entryDirection===1?'rhythm-long':row.entryDirection===-1?'rhythm-short':'') : ''" :title="row.isHeld?'管理现有批次':'打开开仓卡片；按VWAP趋势方向交易，TD仅供参考'" :aria-label="ticker(row.symbol)+(row.isHeld?'管理持仓':'开仓')" @click="openRank(row)">{{ row.isHeld?'管理':row.entryDirection===1?'开多':row.entryDirection===-1?'开空':'开仓' }}</button>
         </div></div>
         <div v-if="!visibleRankingRows.length" class="rhythm-track-empty">{{ positionsReady===false?'正在同步持仓':'等待持仓或有效趋势候选' }}</div>
@@ -538,4 +657,4 @@ const MarketRhythm = {
     </div>
   </div>`,
 };
-if(typeof module!=='undefined')module.exports={MarketRhythm,RhythmTrack,rhythmChartModel,rhythmTime,rhythmSessionState,rhythmTradePreview,rhythmConfirmedTd,rhythmFormingPoint,rhythmPositions,rhythmHoldingRankChanges,rhythmDisplaySlots,rhythmRankingReady,rhythmTdFact,rhythmVwapFact,rhythmEntryWindow};
+if(typeof module!=='undefined')module.exports={rhythmSortedFrame,MarketRhythm,RhythmTrack,rhythmChartModel,rhythmTime,rhythmSessionState,rhythmTradePreview,rhythmConfirmedTd,rhythmFormingPoint,rhythmPositions,rhythmHoldingRankChanges,rhythmDisplaySlots,rhythmRankingReady,rhythmTdFact,rhythmVwapFact,rhythmEntryWindow};

@@ -28,7 +28,7 @@ import time
 import uuid
 from execution.candidate_policy import POLICY_KEY, TIMER_RULE, breakeven_due_at, confirmed_minute_end, confirmed_candidate_st, valid_policy, vwap_entry_check, protection_price, trailing_reference
 from execution.intelligent_exit import STATE_KEY as INTELLIGENT_EXIT_STATE, plan_exit, valid_options
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, replace, field, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -55,6 +55,7 @@ FAILED = "FAILED"       # 下单失败
 CLOSED = "CLOSED"       # 已平仓
 
 _OPEN_STATES = OPEN_ORDER_VALUES
+_BROKER_FLAT_NOTE = "券商净仓为0，本地批次待核销；请使用清理无仓记录核对真实成交"
 _CANCEL_WAIT_SECONDS = 8.0
 _WATCH_POLL_SECONDS = 1.0
 
@@ -70,8 +71,8 @@ class OrderLot:
     entry_px: float                 # LMT 限价或 MKT 预期成交参考价；实际成交看 avg_fill
     stop_px: float                  # STP 止损触发价
     trail_amount: float             # 遗留字段（历史 TRAIL lot），新单恒为 0
-    init_entry_px: float = 0.0      # 下单时风险参考价（R 基准，改价/成交后不变化）
-    init_stop_px: float = 0.0       # 下单时计划止损（R 风险基准，跟踪后不变化）
+    init_entry_px: float = 0.0      # R基准；仅新手动MKT成交校准改为实际成交基准
+    init_stop_px: float = 0.0       # R基准；成交校准后固定，不随盈利跟踪改变
     init_risk_usd: float = 0.0      # 下单时计划风险金额（qty × 每股初始风险）
     max_position_pct: float = 0.0   # 下单时仓位上限%（0=不封顶；回踩改价股数封顶用）
     atr_mult: float = 1.0           # 下单时全局止损 ATR 倍数（突破成交补挂止损锚定价 ∓ atr_mult×ATR；默认 1.0 兼容旧状态文件）
@@ -236,9 +237,15 @@ class OrderManager:
         self.on_fill_event = None      # Optional audit callback; never drives orders.
         # 价格提供者（console 注入 TV 现价；None 时回退 gateway.last_price）
         self.price_provider = None
+        self.block_losing_additions = False  # Production explicitly enables this rule.
+        self.prohibit_stop_widening = False
+        from execution.stop_guard import StopWideningGuard
+        self.stop_guard = StopWideningGuard(self)
+        self.on_risk_event = None
         # 行情健康提供者（console 注入；回测/离线测试可为 None）
         self.market_health = None
         self.entry_admission = None  # Production injects confirmed candidate/direction admission.
+        self.manual_entry_admission = None  # Ordinary manual cards omit ranking membership only.
         self.candidate_protection_options = None  # Shared live controls; only opted-in candidate lots.
         self.intelligent_exit_options = None  # Explicit global opt-in, all console-managed positions.
         self.intelligent_exit_market = None
@@ -246,7 +253,11 @@ class OrderManager:
         self._load()
 
     def _symbol_position_block(self, symbol, qty, price, exclude_lot_id=None):
-        """按股票合计未平仓及待成交数量，空多不互抵；未知净值拒绝新增。"""
+        """Only this order is capped at 140%; same-stock additions are not summed.
+
+        The legacy method name and exclude_lot_id argument remain for callers.
+        Direction, open risk and ownership checks are independent of this cap.
+        """
         if self.position_equity is None:
             return ""
         try:
@@ -254,18 +265,33 @@ class OrderManager:
         except Exception:
             equity = 0
         if not math.isfinite(equity) or equity <= 0:
-            return f"账户净值未就绪，无法检查单只股票{config.RISK_MAX_SYMBOL_POSITION_PCT:g}%仓位上限"
-        ticker = symbol.split(":")[-1]
-        existing = sum(
-            max(lot.filled_qty, lot.qty - lot.close_filled_qty)
-            if lot.state == PENDING or lot.entry_submission_pending else lot.filled_qty
-            for lot in self._lots.values()
-            if lot.lot_id != exclude_lot_id and lot.symbol.split(":")[-1] == ticker
-            and (lot.state in _OPEN_STATES or lot.entry_submission_pending)
-        )
-        if (existing + qty) * price > equity * config.RISK_MAX_SYMBOL_POSITION_PCT / 100 + 1e-8:
-            return f"{ticker}持仓及待成交合计超过单只股票{config.RISK_MAX_SYMBOL_POSITION_PCT:g}%仓位上限"
+            return f"账户净值未就绪，无法检查单笔{config.RISK_MAX_SYMBOL_POSITION_PCT:g}%仓位上限"
+        quantity, reference = finite_number(qty), finite_number(price)
+        if quantity is None or quantity <= 0 or reference is None or reference <= 0:
+            return "单笔仓位检查：数量或参考价无效"
+        if quantity * reference > equity * config.RISK_MAX_SYMBOL_POSITION_PCT / 100 + 1e-8:
+            ticker = symbol.split(":")[-1]
+            return f"{ticker}本笔订单超过单笔{config.RISK_MAX_SYMBOL_POSITION_PCT:g}%仓位上限"
         return ""
+
+    async def _losing_addition_block(self, symbol, side, price=0):
+        if not self.block_losing_additions:
+            return ''
+        ticker = symbol.split(':')[-1].upper()
+        held = [l for l in self._lots.values() if l.symbol.split(':')[-1].upper()==ticker
+                and l.side==side and l.state in _OPEN_STATES and l.filled_qty>0]
+        if not held:
+            return ''
+        if any(not math.isfinite(l.avg_fill) or l.avg_fill<=0 for l in held):
+            return '加仓检查：持仓实际成本未知，禁止加仓'
+        observed = self.price_provider(symbol) if self.price_provider is not None else await self._gw.last_price(symbol)
+        if type(observed) not in (int,float) or not math.isfinite(observed) or observed<=0:
+            return '加仓检查：当前价格未就绪，禁止加仓'
+        qty = sum(l.filled_qty for l in held)
+        cost = sum(l.avg_fill*l.filled_qty for l in held)/qty
+        if (observed-cost)*(1 if side=='long' else -1) < -1e-8:
+            return f'{ticker}现有持仓浮亏（现价{observed:g}／均价{cost:g}），禁止加仓'
+        return ''
 
     async def _ref_px(self, symbol: str) -> Optional[float]:
         """平仓参考价：优先 price_provider（TV），回退 IBKR snapshot。
@@ -378,6 +404,14 @@ class OrderManager:
         if self.recovery_status()["blocks_entry"]:
             return None, "恢复或持久化问题尚未解决，禁止新入场；请查看恢复状态"
         symbol = symbol.strip().upper()
+        if (signal_snapshot or {}).get("strategy_id") == "ema9_pullback":
+            group_id = signal_snapshot.get("group_id")
+            if group_id and any(
+                lot.signal_snapshot.get("strategy_id") == "ema9_pullback"
+                and lot.signal_snapshot.get("group_id") == group_id
+                for lot in self._lots.values()
+            ):
+                return None, "EMA9回踩本轮已有提交记录；拒单或受理未知均不自动重发，请先核对订单"
         vwap_id = (signal_snapshot or {}).get("opening_vwap_signal_id")
         if vwap_id:
             opening = finite_number(signal_snapshot.get("opening_vwap_opening"))
@@ -431,7 +465,14 @@ class OrderManager:
                 if not valid_policy(policy):
                     return {'ok': False, 'reason': '候选保护设置未就绪'}
                 signal_snapshot[POLICY_KEY] = policy
-            if self.entry_admission is None:
+            ordinary_manual = (manual_entry and limit_type in ('market','vwap_limit')
+                and not any((signal_snapshot or {}).get(key) for key in
+                            ('strategy_id','opening_breakout_id','opening_vwap_signal_id')))
+            if ordinary_manual and (signal_snapshot or {}).get('candidate_sort') == 'dc_breakout' and self.manual_entry_admission is None:
+                return {'ok': False, 'reason': 'DC榜开仓准入服务未启用'}
+            check = self.manual_entry_admission if ordinary_manual else None
+            check = check or self.entry_admission
+            if check is None:
                 if policy and (policy['vwap_outside_only'] or
                         (policy['trailing_enabled'] and policy['trailing_source']=='st_1m_10_3')):
                     return {'ok': False, 'reason': 'VWAP区间过滤：候选准入服务未启用'}
@@ -440,10 +481,13 @@ class OrderManager:
                 view=(signal_snapshot or {}).get('candidate_view','mixed')
                 if view not in ('mixed','long','short') or not manual_entry and view!='mixed':
                     return {'ok':False,'reason':'候选方向榜仅用于手动开仓'}
-                result=self.entry_admission(symbol,side,time.time(),**({'view':view} if view!='mixed' else {}))
+                sort=(signal_snapshot or {}).get('candidate_sort','position')
+                options=({'sort':'dc_breakout','view':view} if ordinary_manual and sort=='dc_breakout' else
+                         {'view':view} if check is self.entry_admission and view!='mixed' else {})
+                result=check(symbol,side,time.time(),**options)
                 if not isinstance(result,dict) or result.get('ok') is not True:
                     return {'ok':False,'reason':(result or {}).get('reason','候选入场限制：候选验证失败')}
-                simple_entry=(result.get('evidence') or {}).get('entry_policy')=='stock_vwap_side_v1'
+                simple_entry=(result.get('evidence') or {}).get('entry_policy') in ('stock_vwap_side_v1','dc_breakout_side_v1','manual_user_side_v1')
                 if simple_entry and policy is not None:
                     policy={**policy,'vwap_outside_only':False}
                     signal_snapshot[POLICY_KEY]=policy
@@ -489,7 +533,15 @@ class OrderManager:
                              entry_order_type=actual_entry_type)
         except ValueError as error:
             return None, str(error)
-        if self.market_health is not None:
+        # Manual sizing may use a recent minute while the unrelated whole-pool
+        # pipeline is recovering. The trusted admission callback still validates
+        # this stock's reference again before the final broker call.
+        manual_reference = (permission.get('evidence') or {}).get('entry_reference') or {}
+        recent_manual = (manual_entry and limit_type in ('market','vwap_limit')
+            and not (signal_snapshot or {}).get('strategy_id')
+            and manual_reference.get('policy') == 'manual_recent_price_60s_v1'
+            and manual_reference.get('ready') is True)
+        if self.market_health is not None and not recent_manual:
             try:
                 health = self.market_health()
             except Exception as e:
@@ -553,10 +605,33 @@ class OrderManager:
 
         if block := self._symbol_position_block(symbol, qty, max(plan.reference_price, limit_px, breakout_px)):
             return None, block
+        if block := self.stop_guard.entry_block(symbol):
+            return None, block
+        if block := await self._losing_addition_block(symbol,side,plan.reference_price):
+            return None, block
         audit("risk_check_started", placement_requested_at=placement_received_at.get())
-        realized = await self._gw.realized_pnl()  # 熔断基准：今日已实现盈亏
+        realized = (await self._gw.realized_pnl() if self._risk.cfg.daily_loss_halt_enabled else None)
         exposure = self.risk_exposure()
         directions = self.direction_position_counts()
+        if self._risk.cfg.daily_loss_halt_enabled:
+            capacity = self._risk.risk_capacity(realized, exposure["total"])
+            if not capacity['daily_risk_ready']:
+                return None, capacity['daily_risk_block_reason']
+            budget = min(risk_usd if risk_usd > 0 else self._risk.cfg.per_trade_usd,
+                         capacity['available_entry_risk_usd'])
+            # Quantity may only decrease; keep the strategy's exact stop price.
+            distance = abs(plan.reference_price-stop_px)
+            requested_qty = qty
+            qty = min(qty, math.floor(budget/distance))
+            if qty <= 0:
+                return None, "当日／总剩余风险预算不足1股，未下单"
+            risk_usd = budget
+            plan = replace(plan, qty=qty, risk_budget=budget)
+            signal_snapshot = {**(signal_snapshot or {}),
+                'risk_allocation':{**capacity,'requested_qty':requested_qty,'submitted_qty':qty,
+                    'open_risk_usd':exposure['total'],'allocated_budget_usd':budget,
+                    'planned_risk_usd':plan.planned_risk,'day':self._risk.daily_loss_day()},
+                'order_plan':plan.values(),'risk_budget':budget,'planned_risk_usd':plan.planned_risk}
         ok, why = self._risk.check_new_order(
             symbol, side, limit_px, stop_px, qty,
             open_positions=open_positions, daily_pnl=realized, risk_usd=risk_usd,
@@ -581,9 +656,15 @@ class OrderManager:
         if permission.get('evidence'):
             signal_snapshot={**(signal_snapshot or {}),'candidate_admission':permission['evidence']}
 
+        if block := self.stop_guard.entry_block(symbol):
+            return None, block
+        if block := await self._losing_addition_block(symbol,side,plan.reference_price):
+            return None, block
         # R 风险基准锚定预期成交价（market/chase 单 = 现价；其余 = 限价），
         # 溢价只做券商成交保护不进风险/RR 口径
         anchor_entry = plan.reference_price
+        from execution.entry_window import entry_window_state
+        signal_snapshot = {**(signal_snapshot or {}), 'entry_session':entry_window_state(time.time())}
         lot = OrderLot(
             lot_id=lot_id,
             symbol=symbol, side=side, qty=int(qty),
@@ -1474,6 +1555,8 @@ class OrderManager:
                     logger.error("lot %s 入场部分成交后 STOP 数量修改失败: %s -> %s",
                                  lot.lot_id, protective_qty, lot.filled_qty)
             lot.protection_restore_needed = not ok
+            if ok:
+                await self._calibrate_manual_fill_unlocked(lot)
             self._start_exit_watch(lot)
             return ok
         if trail is not None and int(trail.orderStatus.filled or 0) > 0:
@@ -1483,6 +1566,72 @@ class OrderManager:
         lot.note += "；保护单句柄缺失/已终态，实际持仓可能裸仓，需立即核查"
         logger.error("lot %s 入场已成交但无法确认有效 STOP 保护", lot.lot_id)
         return False
+
+    async def _calibrate_manual_fill_unlocked(self, lot, *, reconciled=False):
+        """New manual MKT only; amend the same protection, never widen or resend unknown."""
+        from execution.entry_price import CALIBRATION, calibration_target
+        policy = lot.signal_snapshot.get(CALIBRATION) or {}
+        if (policy.get('version') != 1 or lot.state not in (PENDING, ACTIVE)
+                or lot.entry_order_type != 'MKT' or lot.limit_type != 'market'
+                or lot.signal_snapshot.get('strategy_id')
+                or lot.filled_qty <= 0 or lot.avg_fill <= 0 or lot.partial_exit
+                or lot.breakeven_reached or lot.external_managed):
+            return
+        trail = lot.trail_trade
+        if trail is None or trail.isDone():
+            return
+        attempt = [lot.entry_cumulative_qty or lot.filled_qty, lot.avg_fill]
+        acknowledged_fill = attempt
+        if policy.get('state') == 'unconfirmed':
+            # Only a subsequent broker reconciliation may acknowledge an unknown
+            # result; this path never submits another amendment.
+            requested = policy.get('requested_stop')
+            if (not reconciled or not isinstance(requested, (int,float))
+                    or abs(self._protective_price(trail)-requested) > .005
+                    or trail.orderStatus.status not in ('Submitted','PreSubmitted')):
+                return
+            target = requested
+            # A later partial fill may have changed the average while this
+            # amendment was unknown. Acknowledge only its original intent;
+            # the next reconciliation may calibrate the newer fill separately.
+            acknowledged_fill = policy.get('last_fill')
+        else:
+            if policy.get('last_fill') == attempt:
+                return
+            target = calibration_target(lot)
+            if target is None:
+                return
+            if abs(target-lot.stop_px) >= .005:
+                if lot.trail_modify_blocked_until > time.time():
+                    return  # No broker request yet; retry only after its existing cooldown.
+                policy.update(state='unconfirmed', last_fill=attempt, requested_stop=target,
+                              requested_at=time.time(), previous_stop=lot.stop_px)
+                self._save()  # Durable amendment intent before touching the broker.
+                try:
+                    ok, error = await self._update_trail_unlocked(lot, target)
+                except Exception as exc:
+                    ok, error = False, str(exc)
+                    logger.exception('lot %s 成交止损校准通信异常，保持待核对',lot.lot_id)
+                if not ok:
+                    policy['error'] = error
+                    lot.note += '；成交止损校准结果待核对，保留原保护，不自动重发'
+                    logger.warning('lot %s 成交止损校准待核对: %s',lot.lot_id,error)
+                    self._save()
+                    return
+        lot.stop_px = target
+        sign = 1 if lot.side == 'long' else -1
+        distance = max(0, sign*(lot.avg_fill-target))
+        lot.init_entry_px = lot.avg_fill
+        lot.init_stop_px = target
+        lot.init_risk_usd = round(lot.qty*distance, 4)
+        policy.update(state='calibrated', last_fill=acknowledged_fill, actual_average=lot.avg_fill,
+                      calibrated_stop=target, actual_risk_per_share=distance, confirmed_at=time.time())
+        policy.pop('error',None)
+        self.stop_guard.remember(lot,target)
+        self._set_targets(lot)
+        self._save()
+        logger.info('lot %s 成交校准: 均价 %.4f STOP %.2f 每股计划风险 %.4f',
+                    lot.lot_id,lot.avg_fill,target,distance)
 
     async def _handle_entry_terminal(self, lot: OrderLot) -> bool:
         trade = lot.entry_trade
@@ -1667,6 +1816,7 @@ class OrderManager:
         lot.updated_at = time.time()
         self._save()
         if protected:
+            await self._calibrate_manual_fill_unlocked(lot)
             self._start_exit_watch(lot)
         logger.warning("lot %s %s %s按成交真相激活：%d 股 @%.4f，保护单%s",
                        lot.lot_id, lot.symbol, source, lot.filled_qty,
@@ -1689,6 +1839,7 @@ class OrderManager:
                     self._save()
                     return
                 if changed:
+                    await self._calibrate_manual_fill_unlocked(lot)
                     self._save()
             await asyncio.sleep(_WATCH_POLL_SECONDS)
 
@@ -1978,6 +2129,14 @@ class OrderManager:
                              lot.breakout_order_id, lot.close_order_id)
         self._save()
 
+    async def preview_record_cleanup(self):
+        from execution.record_cleanup import preview
+        return await preview(self)
+
+    async def cleanup_records(self, items, trader):
+        from execution.record_cleanup import apply
+        return await apply(self, items, trader)
+
     async def reconcile(self) -> None:
         async with self._reconcile_lock:
             try:
@@ -2143,6 +2302,18 @@ class OrderManager:
         lot.trail_order_id = self._trade_order_id(stop)
         lot.stop_px = self._protective_price(stop)
 
+    def _defer_flat_record(self, lot, held):
+        # A net-zero symbol is not enough to invent a per-lot exit, but it
+        # must not enter the automatic protection-restoration retry loop.
+        if held == 0 and lot.filled_qty > 0:
+            if lot.note != _BROKER_FLAT_NOTE:
+                lot.note = _BROKER_FLAT_NOTE
+                lot.updated_at = time.time()
+            return True
+        if lot.note == _BROKER_FLAT_NOTE:
+            lot.note = ""
+        return False
+
     async def _reconcile_once(self) -> None:
         """按本 lot 自有订单对账；快照未知或无法归因时只保留并告警。"""
         if not (self._gw.enabled and self._gw._connected):
@@ -2178,6 +2349,10 @@ class OrderManager:
                            type(broker_pos).__name__)
             return
 
+        if self.prohibit_stop_widening:
+            self.stop_guard.resume()
+            for trade in trades.values():
+                self.stop_guard.observe(trade)
         if self.external_adoption_enabled or any(lot.external_managed for lot in open_lots):
             await self._reconcile_external_positions(broker_pos)
 
@@ -2311,6 +2486,8 @@ class OrderManager:
                     trail = lot.trail_trade
                     if trail is not None:
                         self._record_exit_fill(lot, "trail")
+                        if self._defer_flat_record(lot, held):
+                            continue
                         if trail.isDone():
                             outcome = await self._handle_trail_terminal(lot)
                             if outcome == "unprotected" \
@@ -2323,12 +2500,15 @@ class OrderManager:
                             elif outcome == "closed":
                                 self._emit_closed(lot)
                             continue
+                        await self._calibrate_manual_fill_unlocked(lot,reconciled=True)
                         if lot.protection_restore_needed and lot.filled_qty > 0:
                             # 入场部分成交时 modify_stop_qty 的瞬时失败可在此安全重试。
                             await self._restore_protection(lot)
                         self._start_exit_watch(lot)
                         continue
 
+                    if self._defer_flat_record(lot, held):
+                        continue
                     if lot.protection_restore_needed and lot.filled_qty > 0:
                         if await self._restore_protection(lot):
                             self._start_exit_watch(lot)
@@ -2514,6 +2694,8 @@ class OrderManager:
                 return False, "已升级市价单，不再逐 bar 改价"
             new_limit = round(new_limit, 2)
             new_stop = round(new_stop, 2)
+            if block := self.stop_guard.amendment_block(lot,new_stop):
+                return False,block
             new_breakout = round(new_breakout, 2)
             if new_limit <= 0 or new_stop <= 0:
                 return False, "限价/止损必须为正"
@@ -2578,6 +2760,8 @@ class OrderManager:
                 return False, "该 bar 已尝试过改价"
             new_limit = round(new_limit, 2)
             new_stop = round(new_stop, 2)
+            if block := self.stop_guard.amendment_block(lot,new_stop):
+                return False,block
             new_qty = int(new_qty or 0)
             if new_limit <= 0 or new_stop <= 0:
                 return False, "限价/止损必须为正"
@@ -2674,6 +2858,7 @@ class OrderManager:
         ok = await self._gw.modify_stop(lot, round(new, 2))
         if ok:
             lot.stop_px = round(new, 2)
+            self.stop_guard.remember(lot,lot.stop_px)
             # 止损处于成本有利侧（含越过成本）即视为已保本，不要求精确等于成本
             cost = lot.avg_fill if lot.avg_fill > 0 else lot.entry_px
             favorable = ((lot.side == "long" and new >= cost - 0.01)
@@ -2718,12 +2903,11 @@ class OrderManager:
         return merged
 
     async def protect_intelligent_exit(self, lot_id: str, snapshot: dict, *, now: float) -> dict:
-        """Global, opt-in timer + confirmed TD exits, with durable deduplication.
+        """Legacy API for opt-in intelligent breakeven; no TD exits or reductions.
 
-        Selection is serialized with stop operations. Exit/reduction is rechecked
-        inside its own public operation lock, so queued calls cannot reduce twice
-        or ignore a newly disabled switch. Unknown broker outcomes use the normal
-        CLOSING/partial_exit reconciliation and are never resent here.
+        Watermarks and the fixed initial distance are saved under the lot lock.
+        Cost-crossed targets use the existing market-exit coordinator, including
+        its last-moment recheck and unknown-result reconciliation.
         """
         waiting = {'ok': True, 'action': 'waiting'}
         options = self.intelligent_exit_options() if self.intelligent_exit_options else None
@@ -2741,76 +2925,70 @@ class OrderManager:
             return waiting
         started = time.monotonic()
         async with self._operations.run(lot_id, OperationKind.STOP, lock=self._lot_lock(lot)) as decision:
-            if not decision.allowed or lot.state != ACTIVE or lot.partial_exit or lot.filled_qty <= 0:
+            if (not decision.allowed or lot.state != ACTIVE or lot.partial_exit or lot.filled_qty <= 0
+                    or lot.entry_submission_pending or lot.external_managed):
                 return waiting
-            state = lot.signal_snapshot.setdefault(INTELLIGENT_EXIT_STATE, {'version': 1})
+            state = lot.signal_snapshot.setdefault(INTELLIGENT_EXIT_STATE, {'version': 2})
             entry = lot.entry_broker_time or lot.entry_time
+            changed = False
             if not state.get('entry_time') and entry and 0 < entry <= now:
                 state.update(entry_time=entry, timer_rule=TIMER_RULE)
+                changed = True
+            current_now = now + max(0, time.monotonic()-started)
+            current_data = ((self.intelligent_exit_market() or {}).get(lot.symbol, {})
+                            if self.intelligent_exit_market else snapshot)
+            plan = plan_exit(lot, current_data, self.intelligent_exit_options(), current_now)
+            updates = plan.pop('state_updates', {})
+            if any(state.get(k) != v for k, v in updates.items()):
+                state.update(updates)
+                changed = True
+            if changed:
+                state['version'] = 2
                 self._save()
-            plan = plan_exit(lot, snapshot, self.intelligent_exit_options(), now)
             action = plan['action']
-            if action == 'waiting':
+            if action in ('waiting', 'protected'):
                 return waiting
-            if action == 'half' and self._gw.enabled:
+            if action == 'stop':
                 trail = lot.trail_trade
-                if (trail is None or trail.isDone()
-                        or trail.orderStatus.status not in ('Submitted', 'PreSubmitted')
-                        or float(trail.orderStatus.filled or 0) > lot.trail_order_filled_qty):
-                    return waiting
-            if action == 'half' and lot.filled_qty <= 1:
-                state.update(td_consumed_bar=plan['td']['bar_time'], half_episode=plan['episode'],
-                             half_unavailable='余仓不足2股，不能减半；保留余仓等待后续保护')
-                self._save()
-                return {**waiting, 'action': 'half_skipped', 'detail': state['half_unavailable']}
-            if action in ('stop', 'protected'):
-                trail = lot.trail_trade
-                if action == 'stop' and ((self._gw.enabled and trail is None) or (trail is not None and
+                if ((self._gw.enabled and trail is None) or (trail is not None and
                     (trail.isDone() or trail.orderStatus.status not in ('Submitted', 'PreSubmitted')
                      or float(trail.orderStatus.filled or 0) > 0)) or lot.trail_order_filled_qty > 0):
                     return waiting
-                if action == 'protected':
-                    state.update(timed_breakeven_done=True, due_at=plan['due_at'])
-                    self._save()
-                    return waiting
+                state['last_decision'] = dict(plan, observed_at=now, remaining_qty=lot.filled_qty)
+                self._save()
                 ok, detail = await self._update_trail_unlocked(lot, plan['target_stop'])
                 outcome = {**plan, 'ok': ok, 'action': 'stop_updated' if ok else 'failed', 'detail': detail}
                 if ok:
-                    state.update(timed_breakeven_done=True, breakeven_minutes=plan['breakeven_minutes'],
-                                 due_at=plan['due_at'], breakeven_applied_at=now)
+                    from execution.intelligent_exit import cost_stop
+                    cost_target = cost_stop(lot.avg_fill, lot.side)
+                    completed = lot.stop_px >= cost_target if lot.side == 'long' else lot.stop_px <= cost_target
+                    if completed:
+                        state.update(breakeven_completed=True, completed_at=now,
+                                     completion_source=plan['sources'][0], breakeven_minutes=plan['breakeven_minutes'])
+                    if plan['sources'][0] in ('timed_breakeven', 'ten_minute_deadline'):
+                        state.update(timed_breakeven_done=True, due_at=plan['due_at'], breakeven_applied_at=now)
                 state['last_result'] = dict(outcome, observed_at=now)
                 self._save()
                 return outcome
 
         def pre_submit(current):
             if self.market_health is not None and self.market_health().get('stale', True):
-                return '行情已陈旧，跳过旧智能退出请求'
+                return '行情已陈旧，跳过旧智能保本请求'
             current_now = now+max(0, time.monotonic()-started)
             current_data = ((self.intelligent_exit_market() or {}).get(current.symbol, {})
                             if self.intelligent_exit_market else snapshot)
             current_plan = plan_exit(current, current_data, self.intelligent_exit_options(), current_now)
-            if (current.entry_submission_pending or current_plan['action'] != action
-                    or current_plan.get('exit_reason') != plan['exit_reason']
-                    or current_plan.get('episode') != plan.get('episode')):
-                return '智能退出设置或行情已变化，跳过旧请求'
-            state = current.signal_snapshot.setdefault(INTELLIGENT_EXIT_STATE, {'version': 1})
-            if current_plan.get('td'):
-                state['td_consumed_bar'] = current_plan['td']['bar_time']
-                if action == 'half':
-                    state['half_episode'] = current_plan['episode']
+            if (current.entry_submission_pending or current.external_managed or current_plan['action'] != 'close'
+                    or current_plan.get('exit_reason') != plan['exit_reason']):
+                return '智能保本设置或行情已变化，跳过旧请求'
+            state = current.signal_snapshot.setdefault(INTELLIGENT_EXIT_STATE, {'version': 2})
+            state.update(current_plan.pop('state_updates', {}))
             state['last_decision'] = dict(current_plan, observed_at=current_now, remaining_qty=current.filled_qty)
-            # The public operation atomically saves this evidence with its
-            # CLOSING or partial_exit intent before calling the broker.
             return ''
 
-        if action == 'half':
-            ok, detail = await self.close_half(lot_id, ref_px=plan['price'], exit_reason=plan['exit_reason'],
-                                               market_exit=True, _pre_submit=pre_submit)
-        else:
-            ok, detail = await self.close_lot(lot_id, ref_px=plan['price'], exit_reason=plan['exit_reason'],
-                                              market_exit=True, _pre_submit=pre_submit)
-        return {**plan, 'ok': ok, 'action': ('half_submitted' if action == 'half' else 'close_submitted') if ok else 'failed',
-                'detail': detail}
+        ok, detail = await self.close_lot(lot_id, ref_px=plan['price'], exit_reason=plan['exit_reason'],
+                                        market_exit=True, _pre_submit=pre_submit)
+        return {**plan, 'ok': ok, 'action': 'close_submitted' if ok else 'failed', 'detail': detail}
 
     async def protect_candidate_order(self, lot_id: str, snapshot: dict, *, now: float) -> dict:
         """Apply the explicitly selected per-lot timer/trailing policy to the existing STOP.
@@ -3279,6 +3457,11 @@ class OrderManager:
                 reason = "部分退出尚未完成核对，禁止重复减仓或叠加全量平仓"
             elif lot.state == CLOSING and lot.close_trade is None:
                 reason = "退出尚未完成，等待核对自有订单与成交，禁止重复平仓"
+            elif lot.state == ACTIVE and any(
+                    d.get("symbol") == lot.symbol.split(":")[-1].upper()
+                    and d.get("broker_qty") == 0 and d.get("local_qty") != 0
+                    for d in self._position_differences):
+                reason = "最近对账券商净仓为0，本地成交记录待核销；请使用清理无仓记录核对真实成交"
             elif lot.state == ACTIVE and (lot.protection_restore_needed or (
                     getattr(self._gw, "enabled", False) and (lot.trail_trade is None or lot.trail_trade.isDone()))):
                 reason = "保护止损单尚未确认，等待对账恢复或人工核查"

@@ -1,0 +1,76 @@
+//@version=6
+indicator("1分钟 DC 持续突破 · 60 / 10", overlay=false, precision=0)
+if not timeframe.isminutes or timeframe.multiplier != 1
+    runtime.error("请使用一分钟K线")
+int dcLength = input.int(60, "DC通道周期", minval=2)
+int windowMinutes = input.int(10, "突破统计分钟数", minval=1, maxval=60)
+string et = "America/New_York"
+int opening = timestamp(et, year(time, et), month(time, et), dayofmonth(time, et), 9, 30)
+bool regular = not na(time("1", "0930-1600:23456", et))
+int dayKey = year(time, et) * 10000 + month(time, et) * 100 + dayofmonth(time, et)
+bool newDay = na(dayKey[1]) or dayKey != dayKey[1]
+// DC includes this bar. Only a strictly advancing edge is a breakout;
+// touching the same high/low or an old extreme expiring is not a new one.
+float upper = ta.highest(high, dcLength)
+float lower = ta.lowest(low, dcLength)
+float relativePosition = upper > lower ? (close - (upper + lower) / 2) / ((upper - lower) / 2) : 0
+bool channelReady = bar_index >= dcLength and not na(upper[1]) and not na(lower[1])
+bool upBreak = channelReady and upper > upper[1]
+bool downBreak = channelReady and lower < lower[1]
+var int upRun = 0
+var int downRun = 0
+var int firstUp = na
+var int firstDown = na
+bool contiguous = not newDay and time == time[1] + 60000 and time > opening
+upRun := regular and upBreak ? (contiguous ? nz(upRun[1], 0) + 1 : 1) : 0
+downRun := regular and downBreak ? (contiguous ? nz(downRun[1], 0) + 1 : 1) : 0
+firstUp := newDay ? na : firstUp[1]
+firstDown := newDay ? na : firstDown[1]
+if regular and upBreak and na(firstUp)
+    firstUp := time
+if regular and downBreak and na(firstDown)
+    firstDown := time
+int upCount = 0
+int downCount = 0
+int lastUp = na
+int lastDown = na
+int expected = regular ? math.min(windowMinutes, int((time - opening) / 60000) + 1) : 0
+bool integrity = regular and channelReady
+for i = 0 to windowMinutes - 1
+    if i < expected
+        integrity := integrity and not na(time[i]) and time[i] == time - i * 60000 and channelReady[i]
+        if regular[i] and upBreak[i]
+            upCount += 1
+            if na(lastUp)
+                lastUp := time[i]
+        if regular[i] and downBreak[i]
+            downCount += 1
+            if na(lastDown)
+                lastDown := time[i]
+int side = upCount > downCount ? 1 : upCount < downCount ? -1 : upCount > 0 ? (relativePosition > 0 ? 1 : relativePosition < 0 ? -1 : 0) : 0
+plot(integrity ? 1 : 0, "DC_Ready", display=display.data_window, offset=0)
+plot(integrity ? side : 0, "DC_Direction", display=display.data_window, offset=0)
+plot(integrity ? upCount : na, "DC_Up_Count", color=color.green, offset=0)
+plot(integrity ? downCount : na, "DC_Down_Count", color=color.red, offset=0)
+plot(upper, "DC_Upper", display=display.data_window, offset=0)
+plot(lower, "DC_Lower", display=display.data_window, offset=0)
+plot((upper + lower) / 2, "DC_Midpoint", display=display.data_window, offset=0)
+plot(relativePosition, "DC_Close_Position", display=display.data_window, offset=0)
+plot(integrity ? upRun : 0, "DC_Up_Run", display=display.data_window, offset=0)
+plot(integrity ? downRun : 0, "DC_Down_Run", display=display.data_window, offset=0)
+plot(integrity ? lastUp / 1000 : na, "DC_Last_Up", display=display.data_window, offset=0)
+plot(integrity ? lastDown / 1000 : na, "DC_Last_Down", display=display.data_window, offset=0)
+plot(integrity ? firstUp / 1000 : na, "DC_First_Up", display=display.data_window, offset=0)
+plot(integrity ? firstDown / 1000 : na, "DC_First_Down", display=display.data_window, offset=0)
+plot(regular ? opening / 1000 : na, "Session_Opening", display=display.data_window, offset=0)
+plot(regular ? math.max(opening, time - (windowMinutes - 1) * 60000) / 1000 : na, "DC_Window_Start", display=display.data_window, offset=0)
+plot(expected, "DC_Window_Bars", display=display.data_window, offset=0)
+plot(dcLength, "DC_Length", display=display.data_window, offset=0)
+plot(windowMinutes, "DC_Window_Minutes", display=display.data_window, offset=0)
+// Observation only: this is not an executable entry model.
+plot(0, "Entry_Signal", display=display.data_window, offset=0)
+plot(0, "Direction", display=display.data_window, offset=0)
+plot(float(na), "Entry_Price", display=display.data_window, offset=0)
+plot(float(na), "Long_Stop", display=display.data_window, offset=0)
+plot(float(na), "Short_Stop", display=display.data_window, offset=0)
+plot(float(na), "ATR", display=display.data_window, offset=0)

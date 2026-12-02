@@ -21,7 +21,7 @@ class ResearchService:
         self._backtest_history_lock = asyncio.Lock()
         self._local_pine_history = LocalPineHistory(context.paths.data_dir / "backtest_history.sqlite3")
         self._market_rhythm = MarketRhythmReader(context.paths.data_dir / "market_rhythm.json",
-            symbols=[s for s in config.WATCHLIST if s not in config.TV_DEFAULT_SESSION_SYMBOLS
+            market_session=config.TV_MARKET_SESSION, symbols=[s for s in config.WATCHLIST if s not in config.TV_DEFAULT_SESSION_SYMBOLS
                      or s in ('CAPITALCOM:NAS100', 'CAPITALCOM:SPX500')])
 
     def entry_candidates(self, now=None, *, ranking='trend', view='mixed'):
@@ -33,8 +33,25 @@ class ResearchService:
         from execution.entry_admission import check_candidate
         return check_candidate(self.entry_candidates(now,ranking=ranking,view=view),symbol,side)
 
+    def manual_entries(self, now=None, *, sort='position', view='mixed'):
+        from execution.manual_direction import snapshot as manual_snapshot
+        now=time.time() if now is None else now
+        market=self.context.collector.latest()
+        if sort=='dc_breakout':
+            from execution.dc_entry import snapshot
+            try:advice=snapshot(self._market_rhythm.read(now=now,latest_only=True),market,now,view=view)
+            except Exception:
+                logger.warning('DC方向建议暂不可用，普通手动准入继续按用户方向处理',exc_info=True)
+                advice=None
+            return manual_snapshot(market,now,recommendations=advice)
+        return manual_snapshot(market,now)
+
+    def check_manual_entry(self, symbol, side, now, *, sort='position', view='mixed'):
+        from execution.entry_admission import check_manual_entry
+        return check_manual_entry(self.manual_entries(now,**({'sort':sort,'view':view} if sort=='dc_breakout' else {})), symbol, side)
+
     def entry_candidate_snapshots(self, now=None):
-        from execution.entry_admission import candidate_snapshot
+        from execution.entry_admission import candidate_snapshot, manual_snapshot
         from execution.confirmed_minute import build_snapshot
         now=time.time() if now is None else now
         frame=self._market_rhythm.read(now=now,latest_only=True)
@@ -42,6 +59,11 @@ class ResearchService:
         td=build_snapshot(market,now)
         direction=build_snapshot(market,now,require_td=False)
         views={view:candidate_snapshot(frame,now,market,view=view,td_snapshot=td,direction_snapshot=direction) for view in ('mixed','long','short')}
+        from execution.dc_entry import snapshot as dc_snapshot
+        manual_base=manual_snapshot(market,now,direction_snapshot=direction,td_snapshot=td)
+        from execution.manual_direction import snapshot as user_snapshot
+        manual=user_snapshot(market,now,base=manual_base)
+        dc_views={view:dc_snapshot(frame,market,now,view=view,base=manual_base,root_guard=views['mixed']) for view in ('mixed','long','short')}
         rank_monitor = None
         if frame.get('status') == 'ready' and (frame.get('ranking_session') or {}).get('phase') != 'premarket':
             rank_monitor = {
@@ -50,7 +72,8 @@ class ResearchService:
                 'positions': (frame.get('rank_positions') or {}).get('mixed', {}),
             }
         return {'trend':views['mixed'],'views':views,'confirmed_td':td,'confirmed_vwap':direction,
-                'rank_monitor':rank_monitor}
+                'rank_monitor':rank_monitor,
+                'manual':manual, 'manual_dc_views':dc_views}
 
     async def api_market_rhythm(self, symbol: str = "", watch: str = "") -> dict:
         return await asyncio.to_thread(self._market_rhythm.read, symbol, watch=watch)
@@ -73,8 +96,12 @@ class ResearchService:
             if day and datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
                 raise ValueError("交易日格式应为 YYYY-MM-DD")
             registry = PineModelRegistry.load()
-            if registry.get(req.strategy).local_only:
+            if registry.get(req.strategy).local_only and req.strategy != "ema9_pullback":
                 raise ValueError("该策略尚未接入历史回测")
+            if registry.get(req.strategy).manual_direction and (
+                type(req.params.get("direction")) is not int or req.params["direction"] not in (1, -1)
+            ):
+                raise ValueError("请为回测选择做多或做空")
             for key in ("initial_risk_usd", "equity", "pyramid_breakeven_r", "pyramid_add_unlock_r"):
                 if key in req.params:
                     value = req.params[key]

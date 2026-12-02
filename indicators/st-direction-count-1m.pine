@@ -1,0 +1,48 @@
+//@version=6
+indicator("1分钟 ST 同向计数 · 10,3", overlay=false, precision=0)
+// 仅观察：ST使用订阅时段的真实历史（默认含盘前盘后）预热，只有计数在09:30重置。
+if not timeframe.isminutes or timeframe.multiplier != 1
+    runtime.error("请使用一分钟K线")
+string et = "America/New_York"
+int dayKey = year(time, et) * 10000 + month(time, et) * 100 + dayofmonth(time, et)
+bool newDay = na(dayKey[1]) or dayKey != dayKey[1]
+int opening = timestamp(et, year(time, et), month(time, et), dayofmonth(time, et), 9, 30)
+bool regular = not na(time("1", "0930-1600:23456", et))
+[stLine, stSign] = ta.supertrend(3.0, 10)
+int stDirection = na(ta.atr(10)) or na(stLine) ? 0 : stSign < 0 ? 1 : -1
+var int count = 0
+var bool integrity = false
+var int lastRegularTime = na
+var int previousDirection = 0
+count := newDay ? 0 : nz(count[1], 0)
+integrity := newDay ? false : integrity[1]
+lastRegularTime := newDay ? na : lastRegularTime[1]
+previousDirection := newDay ? 0 : nz(previousDirection[1], 0)
+if regular
+    if time == opening
+        integrity := true
+        count := 0
+        previousDirection := 0
+    else
+        integrity := integrity and not na(lastRegularTime) and time == lastRegularTime + 60000
+    if integrity and stDirection != 0
+        count := stDirection == previousDirection ? count + 1 : 1
+    else
+        count := 0
+    lastRegularTime := time
+    previousDirection := stDirection
+bool ready = regular and integrity and stDirection != 0 and count > 0
+plot(ready ? stDirection * count : na, "ST_Signed_Count", color=stDirection == 1 ? color.green : color.red, offset=0)
+plot(ready ? stDirection : 0, "ST_Direction", display=display.data_window, offset=0)
+plot(ready ? stLine : na, "ST_Price", display=display.data_window, offset=0)
+plot(ready ? count : 0, "ST_Consecutive_Bars", display=display.data_window, offset=0)
+plot(ready ? (time - (count - 1) * 60000) / 1000 : na, "ST_Streak_Start", display=display.data_window, offset=0)
+plot(regular ? opening / 1000 : na, "Session_Opening", display=display.data_window, offset=0)
+plot(ready ? 1 : 0, "Count_Ready", display=display.data_window, offset=0)
+// 没有开仓能力，不改变ST跟踪止盈或其他执行配置。
+plot(0, "Entry_Signal", display=display.data_window, offset=0)
+plot(0, "Direction", display=display.data_window, offset=0)
+plot(float(na), "Entry_Price", display=display.data_window, offset=0)
+plot(float(na), "Long_Stop", display=display.data_window, offset=0)
+plot(float(na), "Short_Stop", display=display.data_window, offset=0)
+plot(float(na), "ATR", display=display.data_window, offset=0)

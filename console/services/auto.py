@@ -180,7 +180,16 @@ class AutoService:
         if not math.isfinite(risk) or risk <= 0:
             raise AutoServiceError(400, "首仓风险预算必须大于 0")
         market = self.collector.latest() or {}
-        outputs = {s: model.from_market(market.get(s) or {}) for s in symbols}
+        selected_direction = params.get("direction") if model.manual_direction else None
+        if model.manual_direction and (type(selected_direction) is not int or selected_direction not in (1, -1)):
+            raise AutoServiceError(400, "请在启动时选择做多或做空")
+        if model.manual_direction:
+            for symbol in symbols:
+                engine = self._engines.get((strategy, instance_id))
+                existing = engine.get_instance(symbol) if engine else None
+                if existing and existing.state != "DONE" and existing.start_direction != selected_direction:
+                    raise AutoServiceError(409, "已有实例的方向已锁定，请先停止并结束该实例，再选择另一方向")
+        outputs = {s: model.from_market(market.get(s) or {}, selected_direction=selected_direction) for s in symbols}
         candidate = None
         if model.startup_candidate_field:
             if len(symbols) != 1 or symbols[0] not in self.watchlist:
@@ -206,7 +215,7 @@ class AutoService:
             )
         if preview:
             qqq = "NASDAQ:QQQ"
-            qqq_direction = model.from_market(market.get(qqq) or {}).direction
+            qqq_direction = model.from_market(market.get(qqq) or {}, selected_direction=selected_direction).direction
             checked = {qqq: qqq_direction, **directions}
             return {"model": model.name, "directions": checked, "symbols": symbols, "risk": risk,
                     **({"candidate": candidate} if candidate is not None else {}),

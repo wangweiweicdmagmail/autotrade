@@ -511,17 +511,40 @@ class MonitoringService:
             for l in self.context.order_mgr.list_lots(active_only=True)
             if l["state"] == "ACTIVE" and not l.get("external_managed") and (l.get("filled_qty") or 0) > 0
         ]
+        active_ids = {d["lot_id"] for d in actives}
+        for alert in self.context.notifier.active_alerts():
+            key = alert["key"]
+            if key.startswith("record_reconcile:") and key.split(":", 1)[1] not in active_ids:
+                await self.context.notifier.recover(key, "批次已结束，记录核对提醒已解除")
         if not actives:
             return
         trades = await self.context.gateway.trade_map()
         if trades is None:
             logger.warning("裸仓巡检跳过：IBKR 订单快照不完整")
             return
+        positions = await self.context.gateway.positions()
+        if positions is None:
+            logger.warning("裸仓巡检跳过：IBKR 持仓快照不完整")
+            return
         for d in actives:
             lot = self.context.order_mgr.get(d["lot_id"])
             if lot is None or lot.state != "ACTIVE":
                 continue
             key = f"naked:{lot.lot_id}"
+            held = positions.get(lot.symbol.split(":")[-1].upper(), 0)
+            if held == 0 or (held > 0) != (lot.side == "long"):
+                # Net position is not a per-lot exit fill or proof that all FA
+                # members are flat. Do not repair the ledger or submit an exit.
+                fails.pop(lot.lot_id, None)
+                await self.context.notifier.recover(key, "券商无对应净仓，转为本地记录核对")
+                await self.context.notifier.recover(key + ":force_closed", "券商无对应净仓，停止裸仓升级")
+                await self.context.notifier.notify(
+                    f"record_reconcile:{lot.lot_id}", "warning", "持仓记录待核对",
+                    f"{lot.symbol} 本地批次 {lot.filled_qty} 股与券商净仓 {held} 不一致；"
+                    "不补挂、不自动平仓，请使用清理无仓记录核对成交。",
+                )
+                continue
+            await self.context.notifier.recover(f"record_reconcile:{lot.lot_id}", "券商同向净仓已恢复，继续保护核查")
             if self.context.monitoring._lot_protection_alive(lot, trades):
                 fails.pop(lot.lot_id, None)
                 await self.context.notifier.recover(key, "STP 保护单已恢复存活")
@@ -714,7 +737,8 @@ class MonitoringService:
         )
 
     async def _auto_breakeven_loop(self) -> None:
-        """普通订单按配置保本，突破单入场所在K线收盘后按信号收盘价保护并保留1R保本。"""
+        """新手动订单1R保本；其他订单沿用各自配置，突破仅按信号收盘保护。"""
+        from execution.manual_entry import PROFIT_BREAKEVEN_KEY, profit_breakeven_due
         scan_tick = 0
         last_error: dict = {}
         last_attempt: dict = {}
@@ -722,11 +746,9 @@ class MonitoringService:
             await asyncio.sleep(1.0)
             try:
                 trading_hours = self.context.system._is_trading_hours()
-                if (
-                    not self.context.gateway._connected
-                    or self.context.collector.data_health()["stale"]
-                ):
+                if not self.context.gateway._connected:
                     continue
+                market_stale = self.context.collector.data_health()["stale"]
                 scan_tick += 1
                 active = self.context.order_mgr.list_lots(active_only=True)
                 market = self.context.collector.latest() or {}
@@ -740,7 +762,7 @@ class MonitoringService:
                     if lot.get("state") != "ACTIVE":
                         continue
                     side = lot.get("side")
-                    if trading_hours and self.context.settings._intelligent_exit().get('enabled') is True:
+                    if trading_hours and not market_stale and self.context.settings._intelligent_exit().get('enabled') is True:
                         outcome = await self.context.order_mgr.protect_intelligent_exit(
                             lot_id, market.get(lot.get('symbol'), {}), now=now)
                         action = outcome['action']
@@ -748,14 +770,34 @@ class MonitoringService:
                             if outcome['ok']:
                                 self.context.events.record_event('intelligent_exit_action',
                                     lot_id=lot_id, symbol=lot.get('symbol'), side=side, **outcome)
-                                logger.info('智能退出 %s %s: %s', lot_id, lot.get('symbol'), outcome)
+                                logger.info('智能保本 %s %s: %s', lot_id, lot.get('symbol'), outcome)
                             elif now-last_error.get('intelligent:'+lot_id, 0) >= 30:
                                 last_error['intelligent:'+lot_id] = now
                                 self.context.events.record_event('intelligent_exit_failed',
                                     lot_id=lot_id, symbol=lot.get('symbol'), side=side, **outcome)
-                                logger.warning('智能退出未完成 %s: %s', lot_id, outcome)
+                                logger.warning('智能保本未完成 %s: %s', lot_id, outcome)
                         if action in ('close_submitted', 'half_submitted') or not outcome['ok']:
                             continue
+                    manual_policy = (lot.get('signal_snapshot') or {}).get(PROFIT_BREAKEVEN_KEY)
+                    if trading_hours and manual_policy:
+                        due = profit_breakeven_due(lot, market.get(lot.get('symbol'), {}), now)
+                        guard_key = 'manual_1r:' + lot_id
+                        if due is not None:
+                            if now - last_attempt.get(guard_key, 0) >= 5:
+                                last_attempt[guard_key] = now
+                                ok, detail = await self.context.order_mgr.breakeven(lot_id)
+                                if ok:
+                                    self.context.events.record_event('auto_breakeven', lot_id=lot_id,
+                                        symbol=lot.get('symbol'), side=side, **due)
+                                    logger.info('手动订单1R保本 %s %s: %s', lot_id, lot.get('symbol'), due)
+                                elif now - last_error.get(guard_key, 0) >= 30:
+                                    last_error[guard_key] = now
+                                    self.context.events.record_event('manual_profit_breakeven_failed',
+                                        lot_id=lot_id, symbol=lot.get('symbol'), reason=detail, **due)
+                                    logger.warning('手动订单1R保本未完成 %s: %s', lot_id, detail)
+                            continue
+                    if market_stale:
+                        continue
                     if self.context.monitoring._is_pyramid_lot(lot):
                         continue
                     if 'candidate_order_policy' in (lot.get('signal_snapshot') or {}):

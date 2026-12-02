@@ -326,6 +326,8 @@ def test_vwap_crossing_during_submission_is_rechecked_without_broker_order(tmp_p
     mgr._gw.place_market_with_stop=AsyncMock()
     if stage=='risk_wait':
         async def pnl():facts['ema9_price']=101;return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save

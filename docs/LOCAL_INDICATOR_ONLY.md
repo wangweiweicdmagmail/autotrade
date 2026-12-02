@@ -1,4 +1,10 @@
+> 2026-12-01更新：普通实盘切换为一分钟确认K线、本地五分钟与日参考聚合、按需Quote执行。指标不消费Quote；原始审计保留。当前边界见[一分钟基础行情与报价](MINUTE_SOURCE_AND_QUOTES.md)，下文冲突描述作为历史。
+
 # 指标计算统一为本地 PineTS（2026-11-22）
+
+2026-11-28更新：股票两个周期恢复extended盘前盘后指标预热，当前以[盘前预热最新口径](PREMARKET_WARMUP_2026-11-28.md)为准；下文regular默认或旧评分版本为历史记录。
+
+2026-11-25：EMA9回踩使用`pine_price_events.js`逐个TV价格更新排队，复用同一本地Pine源码和PineTS worker，直接通知执行模型；只解除该模型新入场对显示节流与一秒轮询的依赖，不新增TV指标订阅或交易所逐笔行情。触线原始证据进入既有审计，详见[事件边界与验证](EMA9_PULLBACK_2ATR.md)。
 
 2026-11-24输入更新：[常规时段与VWAP归一化排序](REGULAR_VWAP_Z_RANKING.md)。股票一分钟和五分钟默认regular；指数default。本地PineTS与TV仅订阅K线的架构不变，旧extended数据保留。
 
@@ -18,7 +24,7 @@
 | 一次性CLI／`npm --prefix service run collect` | `tv_cloud.js` 仅导出K线，旧`--indicators`参数明确拒绝 |
 | 本地诊断 | `python3 service/tv_diag.py` 检查凭据文件、PineTS依赖及本地源码可加载性，不请求TV指标接口 |
 
-正式五分钟worker目前计算原有七个基础指标与黄金信号；一分钟VWAP回踩与只观察的opening_position在同一个一分钟worker池计算，后者供[小区间排名](OPENING_POSITION_RANKING.md)，不改变VWAP原输出。启动进度统计本地实际模型数，不再等待云端脚本正文。
+正式五分钟worker目前计算原有七个基础指标、黄金信号及[EMA9回踩 · 2ATR](EMA9_PULLBACK_2ATR.md)；一分钟VWAP回踩与只观察的opening_position在同一个一分钟worker池计算，后者供[小区间排名](OPENING_POSITION_RANKING.md)，不改变VWAP原输出。启动进度统计本地实际模型数，不再等待云端脚本正文。
 
 ## 已移除的旧实现
 

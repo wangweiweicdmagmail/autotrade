@@ -22,42 +22,31 @@ def pre(at=PRE, complete=False):
     return frame
 
 
-def test_partial_premarket_accepts_ready_members_and_lists_missing_without_enabling_orders(tmp_path):
-    path=tmp_path/'frame.json';f=pre();f['scoring']['pending']=[{'symbol':OTHER,'reason':'ATR'}];put(path,f)
-    reader=MarketRhythmReader(path,symbols=[SYM,OTHER]);out=reader.read(now=PRE+11)
-    assert out['status']=='ready' and out['ranking_session']['phase']=='premarket'
-    assert out['coverage']['missing']==[OTHER] and out['ranks'][0]['symbol']==SYM
-    assert not out['batch_progress']['waiting']
+def test_premarket_warms_indicators_without_publishing_an_opening_range_board(tmp_path):
+    path=tmp_path/'frame.json';f=pre();f['scoring']['stock_session']='extended';put(path,f)
+    out=MarketRhythmReader(path,symbols=[SYM,OTHER],market_session='extended').read(now=PRE+11)
+    assert out['status']=='waiting' and not out['ranks']
+    assert '09:45' in out['message']
     assert not candidate_snapshot(out,PRE+11)['ready']
-    assert MarketRhythmReader(path,symbols=[SYM,OTHER]).read(now=PRE+12)['ranking_snapshot']==out['ranking_snapshot']
 
 
-def test_premarket_coalesces_and_freezes_the_same_minute(tmp_path):
-    path=tmp_path/'frame.json';f=pre();put(path,f);reader=MarketRhythmReader(path,symbols=[SYM,OTHER])
-    assert reader.read(now=PRE+9)['status']=='waiting'
-    first=reader.read(now=PRE+10)
-    late=pre(complete=True);late['ranks'][0]['symbol']=OTHER;put(path,late)
-    assert reader.read(now=PRE+30)['ranking_snapshot']==first['ranking_snapshot']
-    assert reader.read(now=PRE+30)['ranks']==first['ranks']
-    next_frame=pre(PRE+60,complete=True);next_frame['ranks'][0]['symbol']=OTHER;put(path,next_frame)
-    next_out=reader.read(now=PRE+70)
-    assert next_out['ranking_snapshot']['id']!=first['ranking_snapshot']['id']
-    assert next_out['ranks'][0]['symbol']==OTHER
+def test_premarket_does_not_replace_the_previous_complete_regular_batch(tmp_path):
+    path=tmp_path/'frame.json';prior=raw(PRE-86400,with_beta=False);put(path,prior)
+    reader=MarketRhythmReader(path,symbols=[SYM,OTHER]);first=reader.read(now=PRE)
+    for at in (PRE,PRE+60):
+        put(path,pre(at,complete=True));out=reader.read(now=at+11)
+        assert out['ranking_snapshot']==first['ranking_snapshot'] and out['ranks']==first['ranks']
+        assert out['batch_progress']['waiting']
+    assert MarketRhythmReader(path,symbols=[SYM,OTHER]).read(now=PRE+72)['ranking_snapshot']==first['ranking_snapshot']
 
 
-def test_open_rejects_even_fresh_complete_premarket_cohort_then_waits_for_regular_full_batch(tmp_path):
-    path=tmp_path/'frame.json';put(path,pre(OPEN,complete=True))
-    reader=MarketRhythmReader(path,symbols=[SYM,OTHER]);before=reader.read(now=OPEN+10)
-    admitted=candidate_snapshot(before,OPEN+10)
-    assert not admitted['ready'] and '09:45' in admitted['reason']
-    regular=raw(OPEN+60,complete=False,with_beta=False);regular.update(day='2026-11-23',universe=[SYM,OTHER],
-        ranking_session={'version':1,'phase':'regular','cohort':'complete','ready_after':OPEN+60})
-    put(path,regular);waiting=reader.read(now=OPEN+75)
+def test_regular_missing_batch_retains_cache_then_complete_batch_replaces_it(tmp_path):
+    path=tmp_path/'frame.json';put(path,raw(PRE-86400,with_beta=False))
+    reader=MarketRhythmReader(path,symbols=[SYM,OTHER]);before=reader.read(now=PRE)
+    regular=raw(OPEN+900,complete=False,with_beta=False);put(path,regular)
+    waiting=reader.read(now=OPEN+915)
     assert waiting['ranking_snapshot']==before['ranking_snapshot'] and waiting['batch_progress']['waiting']
-    put(path,{**regular,**raw(OPEN+60,with_beta=False), 'day':'2026-11-23','universe':[SYM,OTHER],
-        'ranking_session':regular['ranking_session']})
-    after=reader.read(now=OPEN+76)
-    assert after['ranking_session']['phase']=='regular'
+    put(path,raw(OPEN+900,with_beta=False));after=reader.read(now=OPEN+916)
     assert after['ranking_snapshot']['id']!=before['ranking_snapshot']['id']
     assert after['coverage']['aligned']==after['coverage']['total']
 

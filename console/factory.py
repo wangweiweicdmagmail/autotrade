@@ -32,6 +32,7 @@ def create_app(services=None, *, paths=None):
         finally:
             try:
                 for cleanup in (
+                    context.strategy_runtime.stop_price_events,
                     context.tasks.stop_all,
                     context.news._news_shutdown,
                     context.lifecycle.on_shutdown,

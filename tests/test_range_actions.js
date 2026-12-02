@@ -60,6 +60,8 @@ function harness(side = 'long') {
     $confirm: async (message, title) => { confirmations.push({ message, title }); return mock.confirm(); },
     tradeHeaders: () => ({}), checkWrite403() {},
   };
+  // These legacy ST/range scenarios explicitly exercise the ATR option.
+  ui.slots[0].stopMode='atr_1';
   for (const [name, getter] of Object.entries(options.computed)) {
     Object.defineProperty(ui, name, { get: () => getter.call(ui), configurable: true });
   }
@@ -215,7 +217,7 @@ test('old complete frames cannot overwrite a newer display fallback', () => {
 test('manual market direction switches to current one-minute ST when the server supports it', () => {
   const {ui} = harness();
   const data = ui.market[symbol];
-  const market = {symbol, limitType: 'market'};
+  const market = {symbol, limitType: 'market', stopMode:'atr_1'};
   assert.equal(ui.calcSlot(market).side, 'short');
   ui.status.manual_market_st_interval_seconds = 60;
   const minute = now - 1;
@@ -269,15 +271,15 @@ test('range direction previews and submits either side with matching stops and c
     const source = prepareManualCard(ui, side === 'long' ? -1 : 1);
     mock.fetch = async url => {
       assert.equal(url, '/api/lots/limit-stop');
-      return {lot: {lot_id: 'isolated', symbol, side, qty: 175, entry_px: 109, stop_px: side === 'long' ? 105 : 113}};
+      return {lot: {lot_id: 'isolated', symbol, side, qty: 175, entry_px: 109, stop_px: side === 'long' ? 107 : 111}};
     };
     await ui.toggleMarketDirection(0, true);
     ui.setManualMarketSide(0, side);
     const row = ui.slotRows[0];
     assert.equal(row.side, side);
     assert.equal(row.stSide, side === 'long' ? 'short' : 'long');
-    assert.equal(row.stopPx, side === 'long' ? 105 : 113);
-    assert.equal(row.qty, 175);
+    assert.equal(row.stopPx, side === 'long' ? 107 : 111);
+    assert.equal(row.qty, 350);
     assert.equal(row.ready, true);
     await ui.placeOrder(row);
     assert.equal(requests.length, 1);
@@ -353,6 +355,7 @@ test('VWAP selection updates the manual trade candidate and preview while the pa
   const target = 'NASDAQ:NVDA';
   const minute = now - 1;
   ui.status.candidate_entry_required=true;
+  ui.status.manual_stop_modes=["atr_1","vwap_sigma"];
   ui.status.candidate_beta_filter_version=1;
   ui.status.candidate_order_policy_version=1;
   ui.status.candidate_protection_live_version=1;

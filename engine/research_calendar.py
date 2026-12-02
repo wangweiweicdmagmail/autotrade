@@ -7,13 +7,14 @@ from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo('America/New_York')
-HOLIDAYS = {
-    2026: '01-01 01-19 02-16 04-03 05-25 06-19 07-03 09-07 11-26 12-25',
-    2027: '01-01 01-18 02-15 03-26 05-31 06-18 07-05 09-06 11-25 12-24',
-    2028: '01-17 02-21 04-14 05-29 06-19 07-04 09-04 11-23 12-25',
-}
-EARLY = {'2026-11-27', '2026-12-24', '2027-11-26', '2028-07-03', '2028-11-24'}
-VERSION = 'nyse-ice-2026-2028-v1'
+# One reference calendar shared by research coverage and ranking observation.
+# This does not change broker entry/exit authorization.
+import json
+from pathlib import Path
+_CALENDAR = json.loads((Path(__file__).resolve().parents[1]/'service/cash_session_calendar.json').read_text())
+HOLIDAYS = {int(year): dates for year, dates in _CALENDAR['holidays'].items()}
+EARLY = set(_CALENDAR['early_closes'])
+VERSION = _CALENDAR['version']
 
 
 def schedule(day):

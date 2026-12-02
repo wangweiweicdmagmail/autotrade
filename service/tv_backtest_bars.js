@@ -5,49 +5,16 @@ const path = require('node:path');
 const TradingView = require('@mathieuc/tradingview');
 const {chartSession}=require('./chart_snapshot');
 
-async function fetchBars(symbol, range, cutoff, creds, session='regular') {
-  const client = new TradingView.Client({ token: creds.sessionid, signature: creds.sessionid_sign });
-  const chart = new client.Session.Chart();
-  try {
-    return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => fail('TradingView 历史 K 线请求超时'), 25000);
-      function fail(message) {
-        clearTimeout(timer);
-        reject(new Error(message));
-      }
-      client.onError(() => fail('TradingView 连接失败，请核对网络或登录凭据'));
-      client.onDisconnected(() => fail('TradingView 历史连接已断开'));
-      chart.onError(() => fail('TradingView 无法加载该标的的历史 K 线'));
-      chart.onUpdate(changes => {
-        if (!changes.includes('$prices') || chart.periods.length < range) return;
-        const infos = chart.infos || {};
-        if (!chartSession(infos,session).accepted) {
-          fail('TradingView 未确认所请求的交易时段');
-          return;
-        }
-        clearTimeout(timer);
-        resolve({
-          metadata: {
-            timezone: infos.timezone,
-            minmove: infos.minmov ?? infos.minmove,
-            pricescale: infos.pricescale,
-            session, resolved_session: infos.subsession_id,
-          },
-          bars: chart.periods.map(({ time, open, max, min, close, volume }) => ({
-            time, open, high: max, low: min, close, volume,
-          })).sort((a, b) => a.time - b.time),
-        });
-      });
-      chart.setMarket(symbol, { timeframe: '5', range, to: cutoff, session:session==='default'?undefined:session, adjustment: 'splits' });
-    });
-  } finally {
-    chart.delete();
-    await client.end();
-  }
+async function fetchBars(symbol, range, cutoff, creds, session=require('./market_session').STOCK_SESSION) {
+  const {createMarketClient}=require('./tv_market_proxy');
+  const {fetchDataset}=require('./history_bars');
+  const client=await createMarketClient(TradingView,creds);
+  try {return await fetchDataset(client,symbol,{timeframe:'5',range,to:cutoff,session});}
+  finally {await client.end();}
 }
 
 async function main() {
-  const [symbol, count, anchor, session='regular'] = process.argv.slice(2);
+  const [symbol, count, anchor, session=require('./market_session').STOCK_SESSION] = process.argv.slice(2);
   const range = Number(count);
   const cutoff = Number(anchor);
   if (!/^[A-Z0-9_]+:[A-Z0-9_.!\-]+$/.test(symbol || '') ||

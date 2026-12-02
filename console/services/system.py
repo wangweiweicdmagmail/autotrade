@@ -104,6 +104,7 @@ class SystemService:
         if self.context.system._system_stopping:
             return {"ok": True, "stopping": True, "tws_closed": None, "errors": []}
         self.context.system._system_stopping = True
+        await self.context.strategy_runtime.stop_price_events()
         logger.warning("收到手动关闭系统请求，停止全部 IBKR 控制")
         self.context.events.record_event("system_shutdown_requested")
         errors = []

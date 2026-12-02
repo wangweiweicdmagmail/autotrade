@@ -6,14 +6,32 @@ from typing import List, Literal
 from typing import Optional
 
 
+class QuoteLeaseRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, max_length=80)
+    owner: str = Field('manual', min_length=1, max_length=64)
+    ttl: conint(strict=True, ge=0, le=60) = 30
+
+
+class RecordCleanupItem(BaseModel):
+    lot_id: str = Field(..., min_length=1, max_length=80)
+    plan_id: str = Field(..., min_length=64, max_length=64)
+
+
+class RecordCleanupRequest(BaseModel):
+    items: List[RecordCleanupItem] = Field(..., min_items=1, max_items=50)
+
+
 class UpdateTrailRequest(BaseModel):
     stop_px: float = Field(..., gt=0)
 
 
 class IntelligentExitOptions(BaseModel):
-    version: Literal[1] = 1
+    # Legacy field/API name; v2 is exclusively intelligent breakeven, no TD exits.
+    version: Literal[2] = 2
     enabled: StrictBool = False
-    breakeven_minutes: conint(strict=True, ge=1, le=120) = 5
+    timed_breakeven_enabled: StrictBool = True
+    breakeven_minutes: conint(strict=True, ge=1, le=10) = 5
+    trailing_enabled: StrictBool = True
 
     class Config:
         extra = 'forbid'
@@ -42,19 +60,26 @@ class LimitStopOrderRequest(BaseModel):
     stop_px: float = Field(..., gt=0)
     limit_type: str = "ema"
     reason: str = ""
-    risk_usd: float = 0
+    risk_usd: Optional[float] = None
     max_position_pct: float = 0
     force: bool = False
     market_direction_mode: Literal["st", "manual", "candidate"] = "st"
-    manual_stop_mode: Literal["atr_2", "vwap_sigma"] = "atr_2"
+    manual_stop_mode: Literal["atr_1", "atr_2", "vwap_sigma"] = "atr_1"
     candidate_ranking: Literal["trend"] = "trend"
     candidate_view: Literal["mixed", "long", "short"] = "mixed"
+    candidate_sort: Literal["position", "st_consistency", "dc_breakout"] = "position"
     vwap_limit_level: Literal["vwap", "upper", "lower"] = "vwap"
     range_direction_confirmed: bool = False
     entry_mode: Literal["default", "rhythm_atr", "rhythm_sigma"] = "default"
     candidate_order: Optional[CandidateOrderOptions] = None
     twap_batches: int = 0
     twap_interval_s: int = 60
+
+    @root_validator(pre=True)
+    def numeric_risk_amount(cls, values):
+        if isinstance(values.get('risk_usd'), bool):
+            raise ValueError('本次风险金额必须是数字')
+        return values
 
 
 class OpeningBreakoutOrderRequest(BaseModel):

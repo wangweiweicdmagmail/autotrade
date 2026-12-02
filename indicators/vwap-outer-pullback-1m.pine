@@ -38,3 +38,8 @@ plot(longStop, "Long_Stop", display=display.data_window, offset=0)
 plot(shortStop, "Short_Stop", display=display.data_window, offset=0)
 plot(regular ? atr : na, "ATR", display=display.data_window, offset=0)
 plot(candidate, "Candidate_Direction", display=display.data_window, offset=0)
+
+// Minute-clocked indicator plan; Quote touch is evaluated by the execution adapter.
+plot(entry, "Quote_Touch_Price", display=display.data_window, offset=0)
+plot(candidate == 1 and stop > 0 and stop < entry ? 1 : 0, "Quote_Long_Ready", display=display.data_window, offset=0)
+plot(candidate == -1 and stop > entry ? 1 : 0, "Quote_Short_Ready", display=display.data_window, offset=0)

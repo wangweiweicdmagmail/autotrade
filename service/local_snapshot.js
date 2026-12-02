@@ -136,6 +136,12 @@ function fvgFromPeriod(p, periods, idx) {
         const periods = rows.map(row => definition.model ? periodFromOutput(definition.model, row) :
           row && { ...row, $time: row.time });
         applyOutput(snapshot, definition, periods);
+        if (rows[0]?.indicator_basis_time != null)
+          snapshot[definition.key].indicator_basis_time = rows[0].indicator_basis_time;
+        if (rows[0]?.indicator_known_at != null)
+          snapshot[definition.key].indicator_known_at = rows[0].indicator_known_at;
+        if (rows[0]?.indicator_revision != null)
+          snapshot[definition.key].indicator_revision = rows[0].indicator_revision;
       }
     }
     return snapshot;

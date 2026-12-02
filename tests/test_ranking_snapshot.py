@@ -56,7 +56,7 @@ def test_partial_batches_are_never_the_first_accepted_minute(tmp_path):
 
 def test_api_and_admission_share_old_snapshot_until_next_complete_minute(console_app):
     from starlette.testclient import TestClient
-    reader=console_app.research._market_rhythm;reader.expected_symbols=set(UNIVERSE)
+    reader=console_app.research._market_rhythm;reader.expected_symbols=set(UNIVERSE);reader.market_session="regular"
     put(reader.path,raw())
     displayed=TestClient(console_app.app).get('/api/market-rhythm').json()
     first_id=displayed['ranking_snapshot']['id']
@@ -184,6 +184,8 @@ def test_broker_preflight_rechecks_only_accepted_batches(tmp_path,stage,complete
     def change():put(path,raw(STAMP+60,ranked=OTHER,complete=complete))
     if stage=='risk_wait':
         async def pnl():change();return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save

@@ -66,7 +66,7 @@ createApp({
       lotsReady: false,
       orderSymbolFilter: '',
       orderKindFilter: 'all',
-      maxPositionPct: 140, // 单笔定量及单只股票合计上限；快照同步服务端配置
+      maxPositionPct: 140, // 仅单笔定量上限；同股累计不限比例，风险预算仍合计
       atrMult: 1.0,        // 全局止损 ATR 倍数（快照 status.stop_atr_mult 为准，全客户端同步）
       atrMultDirty: false, // 止损倍数输入框编辑中标记（编辑时不被快照覆盖）
       pyramidAutoBreakeven: true,
@@ -90,6 +90,9 @@ createApp({
       holdingRankState: null,
       holdingRankNotice: null,
       entryCandidates: {ready:false,reason:'等待候选榜单',rows:[]},
+      recordCleanup:{visible:false,loading:false,saving:false,candidates:[],blocked:[],selected:[]},
+      manualDcEntryViews:{},
+      manualEntryCandidates: {ready:false,reason:'等待手动交易确认行情',rows:[]},
       entryCandidateViews: {},
       confirmedVwap: {version:0,rows:{}},
       confirmedTd: {version:0,rows:{}},
@@ -150,6 +153,7 @@ createApp({
       autoNotices: [],            // 金字塔建仓/加仓/平仓事件（语音/通知）
       prioritySpeechCount: 0,
       autoModel: 'ema9_pyramid',
+      autoDirection: 1,
       autoInstanceId: 'default',
       autoModels: [{ id: 'ema9_pyramid', name: 'EMA9-ST-ATR', execution_profile: 'ema9_legacy_pyramid' }],
       fvgReverseAlerts: [],       // 反向 FVG 守卫提醒（锁利/平仓失败）
@@ -222,6 +226,7 @@ createApp({
       tvChromeAddressCopied: false,
       tvExtensionDownload: TV_EXTENSION_DOWNLOAD,
       // 悬浮交易台折叠状态（localStorage 持久化，小屏省空间）
+      quoteLeaseClient: globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2),
       deckCollapsed: (() => { try { return localStorage.getItem('deck_collapsed') === '1'; } catch (e) { return false; } })(),
       fvgFreshIds: {},             // 会话内新到事件 id -> 到达时间（新鲜行高亮用）
       fvgInitDone: false,          // 首屏基线标记（首次快照不补报历史事件）
@@ -261,13 +266,16 @@ createApp({
       ],
       autoSymbols: '',            // 自动策略启动表单：标的（空=全池）
       autoBusy: false,
+      autoRiskBudget: null,
+      autoQuoteStage: '',
       autoProposalBusy: {},       // proposal_id -> 是否正在提交决策
       lastAutoEntryProposals: {}, // 已提醒过的开仓候选（按 proposal_id 去重）
       wbSymbol: '',               // 回测工作台：标的
       wbDay: '',                  // 回测工作台：交易日
       wbStartTime: '09:45',       // 人工观察后启动执行实例的时间（ET）
       wbModel: 'ema9_pyramid',
-      wbRiskUsd: 300,
+      wbDirection: 1,
+      wbRiskUsd: 500,
       wbEquity: 100000,
       wbAutoBreakeven: true,
       wbBreakevenR: 3,
@@ -289,12 +297,12 @@ createApp({
       btResult: null,
       btError: '',
       slots: [
-        { symbol: '', limitType: 'rhythm_market', orderType:'MKT', limitLevel:'vwap', candidateRanking:'trend',candidateView:'mixed', stopMode:'atr_2', manualDirection: null, directionConfirming: false,
-          vwapOutsideOnly:true },
+        { symbol: '', limitType: 'rhythm_market', orderType:'MKT', limitLevel:'vwap', candidateRanking:'trend',candidateView:'mixed',candidateSort:'position', stopMode:'vwap_sigma', manualDirection: null, directionConfirming: false,
+          vwapOutsideOnly:true, riskBudget:null },
       ],
       candidateProtection:{version:1,timed_breakeven_enabled:true,breakeven_minutes:5,trailing_enabled:false,trailing_source:'ema9_5m'},
       candidateProtectionSaving:false,
-      intelligentExit:{version:1,enabled:false,breakeven_minutes:5},
+      intelligentExit:{version:2,enabled:false,timed_breakeven_enabled:true,breakeven_minutes:5,trailing_enabled:true},
       intelligentExitSaving:false,
       placing: false,
       ws: null,
@@ -455,8 +463,12 @@ createApp({
         return hour + ':' + minute;
       });
     },
-    riskUsd() { return this.status.risk_per_trade_usd || 0; },
-    manualSymbols() { const snapshot=this.candidateSnapshotFor('trend',this.slots[0]?.candidateView||'mixed'); return this.status.candidate_entry_required ? (snapshot?.rows||[]).map(r=>r.symbol) : this.watchlist; },
+    riskUsd() {
+      if(this.status.daily_loss_halt_enabled)return Number.isFinite(this.status.available_entry_risk_usd)?this.status.available_entry_risk_usd:0;
+      return this.status.risk_per_trade_usd || 0;
+    },
+    autoRiskSelection() { return this.entryRiskSelection(this.autoRiskBudget); },
+    manualSymbols() { return [...new Set([...this.watchlist,...Object.keys(this.confirmedVwap?.rows||{})])].sort((a,b)=>a.split(':').pop().localeCompare(b.split(':').pop())); },
     nightChart() {
       const rows = (this.night.bars || []).slice(-90);
       const fields = new Map((this.night.history_outputs || []).map(row => [row.time, row]));
@@ -553,7 +565,8 @@ createApp({
       return this.slots.map((slot) => this.calcSlot(slot));
     },
     candidateLimitSides() {
-      return this.slots.map(slot=>(this.entryCandidates.rows||[]).find(row=>row.symbol===slot.symbol)?.side||null);
+      return this.slots.map(slot=>this.status.manual_entry_direction_version===1?this.manualSelectedSide(slot):
+        (this.entryCandidates.rows||[]).find(row=>row.symbol===slot.symbol)?.side||null);
     },
     manualTradeContexts() {
       return this.slots.map(slot => `${slot.symbol}|${slot.limitType}`);
@@ -774,6 +787,7 @@ createApp({
     manualTradeContexts: {
       flush: 'sync',
       handler(contexts, previous = []) {
+        this.refreshQuoteLeases();
         contexts.forEach((context, i) => {
           if (context !== previous[i]) {
             this.slots[i].manualDirection = null;
@@ -803,7 +817,7 @@ createApp({
       this.$message.info('gold signal · ' + summary.join('、') + (fresh.length > 3 ? ' 等 ' + fresh.length + ' 条' : ''));
     },
     fvgWindow(v) { try { localStorage.setItem('fvg_window', String(v)); } catch (e) { /* 忽略 */ } },
-    deckCollapsed(v) { try { localStorage.setItem('deck_collapsed', v ? '1' : '0'); } catch (e) { /* 忽略 */ } },
+    deckCollapsed(v) { this.refreshQuoteLeases(); try { localStorage.setItem('deck_collapsed', v ? '1' : '0'); } catch (e) { /* 忽略 */ } },
     demoMode(v) { try { localStorage.setItem('demo_mode', v ? '1' : '0'); } catch (e) { /* 忽略 */ } },
   },
 
@@ -813,6 +827,7 @@ createApp({
       this.workspaceLayouts = saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {};
     } catch (_) { this.workspaceLayouts = {}; }
     this.fetchAutoModels();
+    setInterval(() => this.refreshQuoteLeases(), 10000);
     this.fetchNightStatus();
     setInterval(() => { if (this.bottomTab === 'night') this.fetchNightStatus(); }, 2000);
     // 先确认本客户端身份（master 以服务端判定为准，不在前端猜 IP），未确认前每 5s 轮询
@@ -872,6 +887,14 @@ createApp({
   },
 
   methods: {
+    refreshQuoteLeases() {
+      if(this.demoMode)return;
+      for(const [index,slot] of this.slots.entries()){
+        if(!slot.symbol)continue;
+        fetch('/api/market/quote-lease',{method:'POST',headers:this.tradeHeaders(true),
+          body:JSON.stringify({symbol:slot.symbol,owner:this.quoteLeaseClient+':'+index,ttl:this.deckCollapsed?0:30})}).catch(()=>{});
+      }
+    },
     nightTime(ts) { return ts ? new Date(ts * 1000).toLocaleString('zh-CN', { timeZone: 'America/New_York', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : '—'; },
     async fetchNightStatus() {
       try { const response = await fetch('/api/night-test/status'); if (response.ok) this.night = await response.json(); } catch (_) { /* show current sample until connection returns */ }
@@ -907,7 +930,7 @@ createApp({
       this.workspaceLayouts[this.workspaceGroup] = { tab: this.bottomTab, height: this.bottomPanelHeight };
       try { localStorage.setItem('workspace_layouts', JSON.stringify(this.workspaceLayouts)); } catch (_) { /* presentation only */ }
     },
-    profileName(profile) { return { single_entry: '单次建仓', ema9_legacy_pyramid: 'EMA9-ST-ATR 金字塔兼容' }[profile] || profile || '未提供'; },
+    profileName(profile) { return { single_entry: '单次建仓', single_entry_fixed_stop: '单次建仓 · 固定初始止损', ema9_legacy_pyramid: 'EMA9-ST-ATR 金字塔兼容' }[profile] || profile || '未提供'; },
     instanceTitle(i) { return `${this.autoModelName(i.strategy)} / ${i.strategy_instance_id || 'default'} / ${i.symbol}`; },
     instanceHasPosition(i) {
       if (Number(i.qty) > 0) return true;
@@ -1366,7 +1389,7 @@ createApp({
         auto_order_failed: '策略下单失败', auto_expired: '埋单过期',
         auto_breakeven: '移动保本', breakout_first_bar_protection: '突破首根K线保护', breakout_close_protection: '突破五分钟保护', auto_trail: 'ST跟踪',
         candidate_order_protection:'候选订单保护',candidate_order_protection_failed:'候选订单保护待重试',
-        intelligent_exit_action:'智能退出仓位',intelligent_exit_failed:'智能退出未完成',
+        intelligent_exit_action:'智能保本',intelligent_exit_failed:'智能保本未完成',
         auto_reverse_close: '反向平仓', auto_done: '实例结束',
         auto_adopted: '收养人工仓',
         auto_entry_proposed: '开仓候选', auto_entry_approved: '确认开仓候选',
@@ -1512,21 +1535,29 @@ createApp({
         return;
       }
       this.autoBusy = true;
+      this.autoQuoteStage = '订阅并核对实时报价…';
       let symbols = [];
       try {
         if (target?.validate && !target.validate()) return;
         symbols = Array.isArray(target?.symbols) ? target.symbols
           : this.autoSymbols.split(',').map(s => s.trim()).filter(Boolean);
+        const risk = this.entryRiskSelection(this.autoRiskBudget);
+        if(!risk.valid)throw new Error(risk.reason);
         const request = {
           strategy: target?.strategy || this.autoModel,
           instance_id: target?.instance_id || this.autoInstanceId, symbols,
+          params:{initial_risk_usd:risk.requested},
         };
+        if (this.autoModels.find(model => model.id === request.strategy)?.manual_direction) {
+          request.params.direction = target?.direction || this.autoDirection;
+        }
         const preview = await fetch('/api/auto/start/preview', {
           method: 'POST', headers: this.tradeHeaders(true), body: JSON.stringify(request),
         });
         this.checkWrite403(preview);
         const check = await preview.json();
         if (!preview.ok) throw new Error(typeof check.detail === 'string' ? check.detail : '方向检查失败');
+        this.autoQuoteStage = '实时报价已核对 · 等待启动确认';
         if (target?.direction && symbols.some(symbol => check.directions[symbol] !== target.direction)) {
           throw new Error('策略方向与锁定目标不一致，请重新核对');
         }
@@ -1535,14 +1566,20 @@ createApp({
         try {
           const candidate = check.candidate;
           const levels = candidate ? `当前外沿 ${candidate.entry_price.toFixed(2)}，ST 止损 ${candidate.stop_px.toFixed(2)}。触线时按最新值重新核对。` : '';
+          const directionSource = request.params?.direction ? '方向由你指定并锁定。' : `QQQ 当前方向：${directionText(check.directions['NASDAQ:QQQ'])}（仅供参考）。`;
+          const quotes = check.quote_readiness?.state === 'ready'
+            ? '实时报价已就绪：' + check.quote_readiness.rows.map(q=>q.symbol.split(':').pop()+' '+q.price.toFixed(4).replace(/0+$/,'').replace(/\.$/,'')).join('、')+'。' : '';
           await this.$confirm(
-            `策略模型 ${check.model}，实例 ${request.instance_id}，首仓预算 $${check.risk}。QQQ 当前方向：${directionText(check.directions['NASDAQ:QQQ'])}（仅供参考）。标的方向：${targets}。${levels}确认启动？`,
+            `策略模型 ${check.model}，实例 ${request.instance_id}，首仓预算 $${check.risk}。${directionSource}标的方向：${targets}。${quotes}${levels}确认启动？`,
             '启动执行实例 · 二次确认', {
               type: 'warning', confirmButtonText: '确认启动', cancelButtonText: '取消',
               closeOnClickModal: false, autofocus: false,
             });
         } catch { return; }
+        if(this.entryRiskSelection(this.autoRiskBudget).requested!==risk.requested)
+          return this.$message.warning('本次风险金额已变更，请重新确认启动');
         if (target?.validate && !target.validate()) return;
+        this.autoQuoteStage = '重新核对实时报价并启动…';
         const r = await fetch('/api/auto/start', {
           method: 'POST', headers: this.tradeHeaders(true),
           body: JSON.stringify({ ...request, symbols: check.symbols, confirmed_directions: check.directions }),
@@ -1560,6 +1597,7 @@ createApp({
         this.$message.error(e.message || String(e));
       } finally {
         this.autoBusy = false;
+        this.autoQuoteStage = '';
       }
     },
     async stopAuto(closePositions) {
@@ -1793,6 +1831,7 @@ createApp({
       this.decisionCollapsed = {};
       try {
         const params = { initial_risk_usd: this.wbRiskUsd, equity: this.wbEquity };
+        if (this.wbSelectedModel.manual_direction) params.direction = this.wbDirection;
         if (this.wbSelectedModel.execution_profile === 'ema9_legacy_pyramid') {
           Object.assign(params, { pyramid_auto_breakeven: this.wbAutoBreakeven,
             pyramid_breakeven_r: this.wbBreakevenR, pyramid_add_unlock_r: this.wbAddUnlockR });
@@ -1964,11 +2003,13 @@ createApp({
         const msg = JSON.parse(ev.data);
         if (msg.type === 'snapshot') {
           this.status = msg.status;
-          if(Number.isFinite(msg.status?.max_symbol_position_pct)&&msg.status.max_symbol_position_pct>0)
-            this.maxPositionPct=msg.status.max_symbol_position_pct;
+          const positionCap=msg.status?.max_order_position_pct??msg.status?.max_symbol_position_pct;
+          if(Number.isFinite(positionCap)&&positionCap>0)this.maxPositionPct=positionCap;
           this.confirmedVwap = msg.confirmed_vwap || {version:0,rows:{}};
           this.entryCandidateViews = msg.entry_candidate_views || {};
           this.entryCandidates = msg.entry_candidates || {ready:false,reason:'等待候选榜单',rows:[]};
+          this.manualDcEntryViews = msg.manual_dc_entry_views || {};
+          this.manualEntryCandidates = msg.manual_entry_candidates || {ready:false,reason:'等待手动交易确认行情',rows:[]};
           this.confirmedTd = msg.confirmed_td || {version:0,rows:{}};
           if(!this.candidateProtectionSaving&&msg.status?.candidate_order_protection)
             this.candidateProtection={...msg.status.candidate_order_protection};
@@ -2788,11 +2829,12 @@ createApp({
       let dirty = false;
       let exitDirty = false;
       for (const l of this.lots) {
-        if(l.state==='CLOSED'&&['candidate_timed_breakeven_stop','intelligent_timed_breakeven'].includes(l.exit_reason)&&!this.lastTimedExit[l.lot_id]){
+        if(l.state==='CLOSED'&&['candidate_timed_breakeven_stop','intelligent_timed_breakeven','intelligent_ten_minute_breakeven','intelligent_initial_risk_trailing'].includes(l.exit_reason)&&!this.lastTimedExit[l.lot_id]){
           const ticker=(l.symbol||'').split(':').pop();
-          const minutes=l.signal_snapshot?.intelligent_exit?.last_decision?.breakeven_minutes??l.signal_snapshot?.candidate_order_protection?.breakeven_minutes_applied;
-          this.speak(`${ticker.split('').join(' ')} 持仓${minutes}分钟，已按保本规则平仓`);
-          this.$notify({title:'定时保本退出',message:`${ticker} 到期时价格已越过成本，已按规则平仓，实际盈亏见订单批次`,type:'warning',duration:10000,position:'bottom-right'});
+          const forced=l.exit_reason==='intelligent_ten_minute_breakeven';
+          const minutes=forced?10:l.signal_snapshot?.intelligent_exit?.last_decision?.breakeven_minutes??l.signal_snapshot?.candidate_order_protection?.breakeven_minutes_applied;
+          this.speak(l.exit_reason==='intelligent_initial_risk_trailing'?`${ticker.split('').join(' ')} 已按智能保本跟踪规则平仓`:`${ticker.split('').join(' ')} 持仓${minutes}分钟，已按保本规则平仓`);
+          this.$notify({title:l.exit_reason==='intelligent_initial_risk_trailing'?'智能保本跟踪退出':'定时保本退出',message:l.exit_reason==='intelligent_initial_risk_trailing'?`${ticker} 价格已越过跟踪保护目标，已按实际余仓平仓，实际盈亏见订单批次`:`${ticker} 到期时价格已越过成本，已按规则平仓，实际盈亏见订单批次`,type:'warning',duration:10000,position:'bottom-right'});
           this.lastTimedExit[l.lot_id]=true;exitDirty=true;
         }
         if (l.breakeven_reached && !this.lastBreakeven[l.lot_id]) {
@@ -2802,7 +2844,7 @@ createApp({
           const smart=l.signal_snapshot?.intelligent_exit;
           const protection=l.signal_snapshot?.candidate_order_protection;
           const timed=smart?.timed_breakeven_done||protection?.breakeven_trigger==='timed_breakeven'&&protection.timed_breakeven_done;
-          const minutes=smart?.breakeven_minutes??protection?.breakeven_minutes_applied;
+          const minutes=smart?.completion_source==='ten_minute_deadline'?10:smart?.breakeven_minutes??protection?.breakeven_minutes_applied;
           this.speak(timed?`${spelled} 持仓${minutes}分钟，已自动保本`:`${spelled} 已保本，止损已至成本或更有利`);
           this.$notify({
             title: timed?'定时自动保本':'保本',
@@ -2841,24 +2883,23 @@ createApp({
       if (el) this.selectRefs[i] = el;
     },
 
-    // 回车：未在列表中选择时，自动切换为匹配的第一个标的
+    normalizeManualSymbol(i, value=this.slots[i]?.symbol) {
+      const symbol=String(value||'').trim().toUpperCase();
+      const matches=this.manualSymbols.filter(s=>s===symbol||(!symbol.includes(':')&&s.split(':').pop()===symbol));
+      this.slots[i].symbol=matches.length===1?matches[0]:symbol;
+    },
+
+    // Enter accepts an exact ticker; never silently choose a different partial match.
     confirmSelect(i) {
-      const sel = this.selectRefs[i];
-      const q = (sel && sel.query ? String(sel.query) : '').trim().toUpperCase();
-      if (!q) return;
-      const matches = this.manualSymbols.filter((sym) => {
-        const t = sym.split(':').pop().toUpperCase();
-        return t.startsWith(q) || t.includes(q);
-      });
-      if (matches.length) {
-        this.slots[i].symbol = matches[0];
-      }
+      const sel=this.selectRefs[i];
+      const query=sel?.states?.inputValue||sel?.query;
+      if(query)this.normalizeManualSymbol(i,query);
     },
 
     // 点选横截面选股结果：单格交易台直接填入选中标的（方向由按钮按趋势自适应）；
     // 所有单标的切图保留同窗口 TV 的固定第六格，失败时显示原因。
     pickScreen(r) {
-      this.slots[0].candidateRanking='trend';this.slots[0].candidateView='mixed';
+      this.slots[0].candidateRanking='trend';this.slots[0].candidateView='mixed';this.slots[0].candidateSort='position';
       this.slots[0].symbol = r.symbol;
       this.$message.success(`已选中 ${r.ticker}`);
       this.tvShow(r.symbol);
@@ -2870,7 +2911,7 @@ createApp({
     },
 
     selectRhythmStock(symbol,options={}) {
-      this.slots[0].candidateView=options.view||'mixed';
+      this.slots[0].candidateView=options.view||'mixed';this.slots[0].candidateSort=options.sort||'position';
       if (symbol) {this.slots[0].candidateRanking='trend';this.slots[0].symbol=symbol;}
     },
 
@@ -2973,10 +3014,10 @@ createApp({
       }
     },
 
-    openRhythmTrade({symbol,frame,ranking='trend',view='mixed'}) {
+    openRhythmTrade({symbol,frame,ranking='trend',view='mixed',sort='position'}) {
       if (!symbol || ranking!=='trend') return;
       this.rhythmFrame=frame;
-      this.slots[0].candidateView=view;
+      this.slots[0].candidateView=view;this.slots[0].candidateSort=sort;
       this.slots[0].candidateRanking='trend';
       this.slots[0].symbol=symbol;
       this.slots[0].limitType='rhythm_market';
@@ -3059,6 +3100,16 @@ createApp({
     async tvShow(symbol) {
       if (!symbol || this.identity !== 'ok') return;
       const request = ++this.tvSwitchRequest;
+      const focus=(this.tvGridLayoutKeys?.focus||'').split(',');
+      const eight=(this.tvGridLayoutKeys?.candidates||'').split(',');
+      // Reuse a confirmed visible chart instead of recreating that stock in
+      // auto_trade's single-cell route after selecting it on another tab.
+      if(focus.length===6&&[0,3,4,5].some(i=>this.sameOrderSymbol(focus[i],symbol))){
+        this.$message.success(`${this.tickerOf(symbol)} 已显示在 auto_trade2`);return;
+      }
+      if(eight.length===8&&this.sameOrderSymbol(symbol,'NASDAQ:QQQ')&&this.sameOrderSymbol(eight[3],symbol)){
+        this.$message.success('QQQ 已固定显示在 auto_trade 右上角');return;
+      }
       let result;
       try {
         if (this.traderName === 'master') {
@@ -3241,7 +3292,7 @@ createApp({
       return { price: +value.toFixed(2) };
     },
 
-    marketStopOutsideBar(bar, side, atr, allowMissingAtr, now, reference = bar.close) {
+    marketStopOutsideBar(bar, side, atr, allowMissingAtr, now, reference = bar.close, multiple = 1) {
       const age = now.getTime() / 1000 - bar.time;
       if (!side || !(age >= 0 && age < 300) ||
           ![bar.low, bar.close, bar.high].every(Number.isFinite) ||
@@ -3253,7 +3304,7 @@ createApp({
         outside = +(outside + (long ? -0.01 : 0.01)).toFixed(2);
       }
       if (!Number.isFinite(atr) || atr <= 0) return allowMissingAtr ? outside : null;
-      const candidate = +(reference + (long ? -2 : 2) * atr).toFixed(2);
+      const candidate = +(reference + (long ? -multiple : multiple) * atr).toFixed(2);
       return long ? Math.min(candidate, outside) : Math.max(candidate, outside);
     },
 
@@ -3265,7 +3316,8 @@ createApp({
         return stop>0&&(side==='long'?stop<reference:stop>reference)?stop:null;
       }
       const bar=data?.bar||{},atr=(data?.ts_c||data?.ts||{}).atr;
-      return this.marketStopOutsideBar(bar,side,atr,this.openingManualStop(bar,side,now)!==null,now,reference);
+      const recentEstimate=data?.manual_reference?.ready===true&&bar.manual_extremes_valid===true;
+      return this.marketStopOutsideBar(bar,side,atr,recentEstimate||this.openingManualStop(bar,side,now)!==null,now,reference,mode==='atr_2'?2:1);
     },
 
     async toggleMarketDirection(i, enabled) {
@@ -3312,13 +3364,149 @@ createApp({
       return ranking==='trend'?this.entryCandidates:{ready:false,reason:'TD榜已移除，仅支持趋势榜开仓',rows:[]};
     },
 
+    manualEntrySnapshotFor(ranking='trend',view='mixed',sort='position') {
+      if(this.status.manual_entry_direction_version===1){
+        const base=this.manualEntryCandidates;
+        if(!this.userDirectedManual(base))return {ready:false,reason:'等待用户自选方向规则，请刷新控制台',rows:[]};
+        if(sort!=='dc_breakout')return base;
+        const advice=this.manualDcEntryViews?.[view];
+        return {...base,rows:base.rows.map(row=>{
+          const rec=advice?.ready?advice.rows?.find(x=>x.symbol===row.symbol):null;
+          return rec?.direction_fact?.ready?{...row,recommended_side:rec.side,recommended_direction:rec.direction,
+            recommendation_source:rec.direction_fact.source,recommendation_fact:rec.direction_fact}:row;
+        })};
+      }
+      if(sort==='dc_breakout')return this.status.manual_dc_entry_version===1
+        ? this.manualDcEntryViews[view]||{ready:false,reason:'等待DC榜开仓确认数据',rows:[]}
+        : {ready:false,reason:'请重启控制台加载DC方向开仓',rows:[]};
+      if(this.status.manual_entry_scope!=='manual_all_symbols_v1')return this.candidateSnapshotFor(ranking,view);
+      const snapshot=this.manualEntryCandidates;
+      return snapshot?.entry_scope==='manual_all_symbols_v1'&&snapshot.candidate_membership_required===false
+        ? snapshot : {ready:false,reason:'等待全标的手动交易规则',rows:[]};
+    },
+
     tdFactState(fact,now=Date.now()/1000){return rhythmTdFact(fact,now);},
 
     quoteEntryState(symbol,now=Date.now()/1000) {
       const data=this.market[symbol]||{},bar=data.bar||{},price=bar.close,stamp=bar.time,observed=data.price_observed_at;
+      const closed=data.data_mode==='closed_minute_v1',q=data.quote;
+      if(closed&&this.status.manual_entry_price_version===1){
+        const r=data.entry_reference,at=r?.at;
+        const ready=!!(r?.version===1&&r.policy==='manual_recent_price_60s_v1'&&r.symbol===symbol&&r.ready===true
+          &&['quote','minute_update','minute_close'].includes(r.source)&&Number.isFinite(r.price)&&r.price>0
+          &&Number.isFinite(at)&&0<at&&at<=now&&now-at<=60);
+        return {ready,price:ready?r.price:null,reference:ready?r:null,
+          detail:ready?'最近60秒有效价格 · '+(r.source==='quote'?'Quote':r.source==='minute_update'?'1分钟推送':'1分钟收盘'):'',
+          reason:ready?'':'最近60秒没有可用价格参考'};
+      }
+      if(closed){
+        const price=q?.price,at=q?.price_time,received=q?.observed_at;
+        const ready=this.quoteSubscriptionState(symbol,now).ready&&q?.contract===1&&q.symbol===symbol
+          &&Number.isFinite(price)&&price>0&&Number.isFinite(at)&&Number.isFinite(received)
+          &&0<at&&at<=received&&received<=now&&now-at<=15&&!String(q.update_mode||'').startsWith('delayed');
+        return {ready,price,reason:ready?'':'等待有效Quote下单价：最新成交缺失、延迟或超过15秒'};
+      }
       const ready=Number.isFinite(price)&&price>0&&Number.isFinite(stamp)&&stamp%300===0&&0<=now-stamp&&now-stamp<300
         &&Number.isFinite(observed)&&stamp<=observed&&observed<=now&&now-observed<=45;
       return {ready,price,reason:ready?'':'等待新鲜且有效的当前价格'};
+    },
+
+    manualPricingData(symbol,now=Date.now()/1000){
+      const data=this.market[symbol],r=this.quoteEntryState(symbol,now).reference;
+      if(!data||!r)return data;
+      const current=Math.floor(now/300)*300,old=data.bar||{};
+      const source=old.time===current?old:r.bar||{};
+      const values=['open','high','low'].map(k=>source[k]).filter(v=>Number.isFinite(v)&&v>0);
+      const extremes=['open','high','low','close'].every(k=>Number.isFinite(source[k])&&source[k]>0)
+        &&source.low<=Math.min(source.open,source.close)&&source.high>=Math.max(source.open,source.close);
+      values.push(r.price);
+      return {...data,bar:{time:current,open:values[0],high:Math.max(...values),low:Math.min(...values),close:r.price,
+        candle_extremes_valid:old.time===current&&old.candle_extremes_valid!==false,
+        manual_reference_view:true,manual_extremes_valid:extremes},manual_reference:r,price_observed_at:r.at};
+    },
+
+    quoteSubscriptionState(symbol,now=Math.max(this.now||0,Date.now()/1000)) {
+      const data=this.market[symbol]||{};
+      if(data.data_mode!=='closed_minute_v1')return this.quoteEntryState(symbol,now);
+      const q=data.quote_display||data.quote,rows=data.quote_status?.symbols;
+      const identity=q?.contract===1&&q.symbol===symbol;
+      const subscribed=Array.isArray(rows)?rows.includes(symbol):identity;
+      const payload=['last_price','price','bid','ask'].some(k=>Number.isFinite(q?.[k])&&q[k]>0);
+      const delayed=String(q?.update_mode||'').startsWith('delayed');
+      const ready=!!(subscribed&&identity&&payload&&Number.isFinite(q.observed_at)&&0<q.observed_at&&q.observed_at<=now&&!delayed);
+      return {ready,reason:ready?'Quote已订阅并收到有效数据':delayed?'Quote为延迟行情':!subscribed?'Quote尚未订阅或已断开':'Quote已订阅，等待有效数据回包'};
+    },
+
+    manualEntryWindow(snapshot,now=Date.now()/1000) {
+      const date=new Date(now*1000),parts=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(date);
+      const get=key=>parts.find(p=>p.type===key)?.value,minute=Number(get('hour'))*60+Number(get('minute'));
+      const start=snapshot.entry_timing?.entry_start||this.status.entry_window_start||(this.status.opening_15m_entry_enabled?'09:30':'09:45');
+      const first=start==='09:30'?570:585,regular=!['Sat','Sun'].includes(get('weekday'))&&minute>=570&&minute<960;
+      return {ready:regular&&minute>=first,reason:'美东 '+start+'–16:00 · 当前 '+get('hour')+':'+get('minute')+(regular&&minute>=first?'，可开仓':'，暂不可开仓')};
+    },
+
+    entryRiskSelection(value) {
+      const base=this.status?.risk_per_trade_usd||this.riskUsd||500;
+      const requested=value==null?base:value;
+      const valid=Number.isFinite(requested)&&requested>=1&&requested<=base;
+      const supported=requested===base||this.status?.entry_risk_override_version===1;
+      return {requested,ceiling:base,valid:valid&&supported,
+        budget:valid?Math.min(requested,Number.isFinite(this.riskUsd)?this.riskUsd:base):0,
+        reason:!valid?'本次风险金额须为1至'+base+'美元':!supported?'请重启控制台加载本次风险金额设置':''};
+    },
+
+    setManualRisk(index,value) { if(!this.placing&&this.slots[index])this.slots[index].riskBudget=Number.isFinite(value)?value:NaN; },
+    setAutoRisk(value) { if(!this.autoBusy)this.autoRiskBudget=Number.isFinite(value)?value:NaN; },
+
+    manualQuoteView(symbol,now=Math.max(this.now||0,Date.now()/1000)) {
+      const data=this.market[symbol]||{},q=data.quote_display||data.quote;
+      const positive=v=>Number.isFinite(v)&&v>0;
+      const valid=!!(q?.contract===1&&q.symbol===symbol&&positive(q.observed_at)&&q.observed_at<=now);
+      const value=key=>valid&&positive(q[key])?q[key]:null;
+      let price=value('last_price')??value('price'),stamp=value('last_price_time')??value('price_time');
+      let age=stamp!==null&&stamp<=now?now-stamp:null;
+      const delayed=valid&&String(q.update_mode||'').startsWith('delayed');
+      const ref=this.status.manual_entry_price_version===1?this.quoteEntryState(symbol,now).reference:null;
+      if(ref){price=ref.price;stamp=ref.at;age=now-stamp;}
+      const fresh=!!ref||price!==null&&age!==null&&age<=15&&!delayed;
+      const bid=value('bid'),ask=value('ask');
+      const legFresh=key=>valid&&positive(q[key])&&q[key]<=now&&now-q[key]<=15&&!delayed;
+      const bidFresh=bid!==null&&legFresh('bid_observed_at'),askFresh=ask!==null&&legFresh('ask_observed_at');
+      const crossed=bid!==null&&ask!==null&&ask<bid;
+      const spread=bid!==null&&ask!==null&&!crossed?ask-bid:null;
+      const pct=spread!==null&&positive(price)&&age!==null?spread/price*100:null;
+      const format=(v,digits=2)=>Number.isFinite(v)?v.toLocaleString('en-US',{minimumFractionDigits:digits,maximumFractionDigits:Math.max(digits,4)}):'—';
+      const spreadFresh=fresh&&bidFresh&&askFresh;
+      return {price:format(age!==null?price:null),bid:format(bid),ask:format(ask),
+        spread:crossed?'异常':format(spread),spreadPct:pct===null?'—':pct.toFixed(3)+'%',
+        fresh,bidFresh,askFresh,spreadFresh,crossed,
+        priceLabel:ref&&ref.source!=='quote'?'价格参考':'最新成交',
+        status:ref?(ref.source==='minute_update'?'1分钟实时推送':ref.source==='minute_close'?'1分钟收盘参考':age<=15?'实时成交':'近期成交参考'):
+          delayed?'延迟报价':fresh?'实时成交':age!==null?'成交价已过期':'等待成交报价',
+        ageText:age!==null?Math.floor(age)+'秒前'+(ref&&ref.source!=='quote'?'价格参考':'成交'):'尚无价格参考',
+        spreadLabel:crossed?'买卖盘异常':spreadFresh?'买卖价差':'参考价差',
+        spreadTitle:'(Ask − Bid) ÷ 最新成交价 × 100%；买卖盘时间分别记录，过期值仅供参考'};
+    },
+
+    autoQuoteMonitor(instance,now=Math.max(this.now||0,Date.now()/1000)) {
+      const q=instance.quote_monitor||{},age=Number.isFinite(q.price_time)?now-q.price_time:null;
+      const fresh=q.version===1&&q.state==='ready'&&Number.isFinite(q.price)&&q.price>0&&age!==null&&age>=0&&age<=15;
+      const expired=q.state==='stale'||q.state==='ready'&&!fresh;
+      const format=v=>Number.isFinite(v)&&v>0?v.toLocaleString('en-US',{maximumFractionDigits:4}):'—';
+      const plan=q.plan_ready===true&&q.indicator_known_at<=now&&q.plan_valid_until>now;
+      const distance=fresh&&plan&&Number.isFinite(q.distance_r)?q.distance_r:null;
+      return {fresh,tone:fresh?'ready':expired||q.state==='delayed'?'stale':'waiting',
+        status:fresh?'实时报价已就绪':q.state==='delayed'?'延迟报价 · 暂不触线':expired?'报价过期 · 暂不触线':q.subscribed?'已订阅 · 等待报价':'正在等待报价订阅',
+        price:format(q.price??q.last_price),age:fresh?Math.floor(age)+'秒前':'',
+        target:format(q.target_price),stop:plan?format(q.planned_stop_price):'—',
+        risk:plan?format(q.risk_distance):'—',
+        distanceLabel:distance!==null&&distance<0?'已越过目标':'距回踩目标',
+        distance:distance===null?'—':Math.abs(distance).toFixed(2)+'R',
+        detail:'1R = 回踩目标与该方向计划止损的距离；按当前Pine计划计算，不是持仓浮盈R或收益保证'};
+    },
+
+    lotHasLiveQuote(row) {
+      return !this.demoMode&&['PENDING','ACTIVE','CLOSING'].includes(row.state)&&row.filled_qty>0;
     },
 
     vwapDirectionState(symbol,side,now=Date.now()/1000,ranking='trend') {
@@ -3338,15 +3526,59 @@ createApp({
         &&snapshot.ema9_required===false&&snapshot.vwap_direction_required===true&&snapshot.beta_filter_required===false;
     },
 
-    vwapFactState(fact,now=Date.now()/1000){return rhythmVwapFact(fact,now);},
+    userDirectedManual(snapshot) {
+      return snapshot?.data_contract_version===5&&snapshot.entry_policy==='manual_user_side_v1'
+        &&snapshot.direction_source==='user_selected_v1'&&snapshot.user_direction_allowed===true
+        &&snapshot.entry_scope==='manual_all_symbols_v1'&&snapshot.candidate_membership_required===false;
+    },
+    manualSelectedSide(slot,snapshot=null) {
+      if(slot.manualDirection?.symbol===slot.symbol&&['long','short'].includes(slot.manualDirection.side))return slot.manualDirection.side;
+      const snap=snapshot||this.manualEntrySnapshotFor(slot.candidateRanking||'trend',slot.candidateView||'mixed',slot.candidateSort||'position');
+      const row=snap.rows?.find(r=>r.symbol===slot.symbol);
+      return row?.recommended_side??row?.side??null;
+    },
+    setManualEntrySide(i,side) {
+      const slot=this.slots[i];
+      if(this.placing||this.status.manual_entry_direction_version!==1||!slot?.symbol||!['long','short'].includes(side))return;
+      slot.manualDirection={symbol:slot.symbol,side};
+      if(['upper','lower'].includes(slot.limitLevel))slot.limitLevel=side==='long'?'upper':'lower';
+    },
 
-    candidateAdmissionReason(symbol,side=null,ranking='trend',view='mixed') {
+    vwapFactState(fact,now=Date.now()/1000){return rhythmVwapFact(fact,now);},
+    dcFactState(fact,now,snapshot) {
+      const known=fact?.version===1&&fact.source==='confirmed_dc_breakout_v1'&&[-1,1].includes(fact.direction)
+        &&Number.isInteger(fact.count)&&fact.count>=0&&fact.count<=10&&Number.isFinite(fact.position);
+      const ready=known&&fact.ready===true&&fact.snapshot_id===snapshot.ranking_snapshot?.id
+        &&fact.confirmed_at===snapshot.ranking_snapshot?.as_of&&fact.bar_time+60===fact.confirmed_at&&fact.confirmed_at<=now;
+      return {...(fact||{}),known,ready,reason:ready?'':'DC方向与榜单确认快照未就绪'};
+    },
+    basicManualEntry(snapshot) {
+      return this.userDirectedManual(snapshot)||this.basicVwapEntry(snapshot)||(snapshot?.data_contract_version===4&&snapshot.entry_policy==='dc_breakout_side_v1'
+        &&snapshot.direction_source==='confirmed_dc_breakout_v1'&&snapshot.vwap_direction_required===false
+        &&snapshot.candidate_sort==='dc_breakout'&&this.status.manual_dc_entry_version===1);
+    },
+
+    candidateAdmissionReason(symbol,side=null,ranking='trend',view='mixed',sort='position') {
       if(!this.status.candidate_entry_required)return '';
       if(ranking!=='trend')return 'TD榜已移除，仅支持趋势榜开仓';
-      const snapshot=this.candidateSnapshotFor(ranking,view),row=(snapshot.rows||[]).find(r=>r.symbol===symbol);
+      const snapshot=this.manualEntrySnapshotFor(ranking,view,sort),row=(snapshot.rows||[]).find(r=>r.symbol===symbol);
+      if(this.userDirectedManual(snapshot)){
+        if(!snapshot.ready)return snapshot.reason||'手动入场未就绪';
+        if(!row)return '本标的没有可用的本地行情';
+        if(!['long','short'].includes(side||row.recommended_side))return '请选择做多或做空';
+        return this.quoteEntryState(symbol).reason;
+      }
+      if(sort==='dc_breakout'){
+        if(!snapshot.ready)return snapshot.reason||'等待DC榜';
+        if(!this.basicManualEntry(snapshot)||!row)return '标的不在当前所选DC前十榜单';
+        const fact=this.dcFactState(row.direction_fact,Date.now()/1000,snapshot),price=this.vwapFactState(row.price_fact);
+        if(!fact.ready||!price.ready)return fact.reason||price.reason;
+        if((side||row.side)!==(fact.direction===1?'long':'short')||row.direction!==fact.direction)return 'DC方向仅可'+(fact.direction===1?'做多':'做空');
+        return this.quoteEntryState(symbol).reason;
+      }
       if(!this.basicVwapEntry(snapshot))return '收盘价／VWAP开仓规则版本不匹配，请刷新页面并加载新版服务';
       if(!snapshot.ready)return snapshot.reason||'等待趋势榜';
-      if(!row)return '不在当前有效前十候选中';
+      if(!row)return snapshot.entry_scope==='manual_all_symbols_v1'?'本标的没有可用的确认行情':'不在当前有效前十候选中';
       const now=Date.now()/1000,fact=this.vwapFactState(row.direction_fact,now);
       if(!fact.ready)return fact.reason;
       if(row.bar_time!==fact.bar_time||row.confirmed_at!==fact.confirmed_at||row.close!==fact.close||row.vwap!==fact.vwap||row.direction!==fact.direction)
@@ -3377,19 +3609,19 @@ createApp({
 
     async saveIntelligentExit(key,value) {
       if(this.intelligentExitSaving||this.demoMode)return;
-      if(this.status.intelligent_exit_version!==1)return this.$message.warning('请重启控制台加载智能退出模块');
-      const defaults={version:1,enabled:false,breakeven_minutes:5};
-      const next={...(this.intelligentExit.version===1?this.intelligentExit:defaults),[key]:value};
-      if(!Number.isInteger(next.breakeven_minutes)||next.breakeven_minutes<1||next.breakeven_minutes>120)
-        return this.$message.warning('保本时间须为1–120分钟的整数');
+      if(this.status.intelligent_exit_version!==2)return this.$message.warning('请重启控制台加载智能保本模块');
+      const defaults={version:2,enabled:false,timed_breakeven_enabled:true,breakeven_minutes:5,trailing_enabled:true};
+      const next={...(this.intelligentExit.version===2?this.intelligentExit:defaults),[key]:value};
+      if(!Number.isInteger(next.breakeven_minutes)||next.breakeven_minutes<1||next.breakeven_minutes>10)
+        return this.$message.warning('保本时间须为1–10分钟的整数');
       this.intelligentExitSaving=true;
       try{
         const response=await fetch('/api/settings',{method:'POST',headers:this.tradeHeaders(true),body:JSON.stringify({intelligent_exit:next})});
         this.checkWrite403(response);const data=await response.json();
-        if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'智能退出设置保存失败');
-        if(data.intelligent_exit?.version!==1)throw Error('后端未确认智能退出设置，请重启控制台');
+        if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'智能保本设置保存失败');
+        if(data.intelligent_exit?.version!==2)throw Error('后端未确认智能保本设置，请重启控制台');
         this.intelligentExit={...data.intelligent_exit};
-        this.$message.success(next.enabled?'智能退出已开启，作用于全部控制台持仓':'智能退出已关闭');
+        this.$message.success(next.enabled?'智能保本已开启，作用于全部控制台持仓':'智能保本已关闭');
       }catch(error){this.$message.error(error.message||String(error));}
       finally{this.intelligentExitSaving=false;}
     },
@@ -3399,8 +3631,8 @@ createApp({
       if(this.status.candidate_protection_live_version!==1)return this.$message.warning('请重启控制台加载实时保护设置');
       const defaults={version:1,timed_breakeven_enabled:true,breakeven_minutes:5,trailing_enabled:false,trailing_source:'ema9_5m'};
       const next={...(this.candidateProtection.version===1?this.candidateProtection:defaults),[key]:value};
-      if(!Number.isInteger(next.breakeven_minutes)||next.breakeven_minutes<1||next.breakeven_minutes>120)
-        return this.$message.warning('保本时间须为1–120分钟的整数');
+      if(!Number.isInteger(next.breakeven_minutes)||next.breakeven_minutes<1||next.breakeven_minutes>10)
+        return this.$message.warning('保本时间须为1–10分钟的整数');
       this.candidateProtectionSaving=true;
       try{
         const r=await fetch('/api/settings',{method:'POST',headers:this.tradeHeaders(true),body:JSON.stringify({candidate_order_protection:next})});
@@ -3414,7 +3646,7 @@ createApp({
     },
 
     candidateVwapState(slot) {
-      const now=Date.now()/1000,candidate=(this.candidateSnapshotFor(slot.candidateRanking||'trend',slot.candidateView||'mixed').rows||[]).find(r=>r.symbol===slot.symbol);
+      const now=Date.now()/1000,candidate=(this.manualEntrySnapshotFor(slot.candidateRanking||'trend',slot.candidateView||'mixed',slot.candidateSort||'position').rows||[]).find(r=>r.symbol===slot.symbol);
       const point=this.rhythmFrame?.tracks?.find(t=>t.symbol===slot.symbol)?.points?.at(-1);
       const mid=candidate?.vwap??point?.[2],sigma=candidate?.sigma??point?.[3];
       const confirmed=candidate?.confirmed_at??(point?.[0]+60);
@@ -3440,21 +3672,29 @@ createApp({
 
     manualEntryChecks(slot) {
       if(!this.status.candidate_entry_required)return [];
-      const ranking=slot.candidateRanking||'trend',view=slot.candidateView||'mixed',snapshot=this.candidateSnapshotFor(ranking,view),candidate=(snapshot.rows||[]).find(r=>r.symbol===slot.symbol);
+      const ranking=slot.candidateRanking||'trend',view=slot.candidateView||'mixed',snapshot=this.manualEntrySnapshotFor(ranking,view,slot.candidateSort||'position'),candidate=(snapshot.rows||[]).find(r=>r.symbol===slot.symbol);
       const side=slot.side||candidate?.side,sign=side==='long'?1:side==='short'?-1:0,now=Date.now()/1000;
       const data=this.market[slot.symbol]||{},quote=this.quoteEntryState(slot.symbol,now);
+      const subscription=this.status.manual_entry_price_version===1?quote:this.quoteSubscriptionState(slot.symbol,now),session=this.manualEntryWindow(snapshot,now);
       const format=v=>Number.isFinite(v)?String(+v.toFixed(5)):'—';
-      const fact=this.vwapFactState(candidate?.direction_fact,now);
-      const aligned=!!(fact.known&&candidate?.bar_time===fact.bar_time&&candidate?.confirmed_at===fact.confirmed_at
+      const dc=slot.candidateSort==='dc_breakout';
+      const fact=dc?this.dcFactState(candidate?.direction_fact,now,snapshot):this.vwapFactState(candidate?.direction_fact,now);
+      const priceFact=dc?this.vwapFactState(candidate?.price_fact,now):fact;
+      const aligned=dc?fact.ready&&candidate?.direction===fact.direction:!!(fact.known&&candidate?.bar_time===fact.bar_time&&candidate?.confirmed_at===fact.confirmed_at
         &&candidate?.close===fact.close&&candidate?.vwap===fact.vwap&&candidate?.direction===fact.direction);
-      const confirmed=!!(snapshot.ready&&this.basicVwapEntry(snapshot)&&aligned&&fact.ready);
+      const userDirected=this.userDirectedManual(snapshot);
+      const confirmed=userDirected?!!sign:!!(this.basicManualEntry(snapshot)&&aligned&&fact.ready&&priceFact.ready);
+      const timeOnlyBlock=!session.ready&&/仅限当日常规盘|开盘前15分钟不开仓/.test(snapshot.reason||'');
+      const rootReady=snapshot.ready||timeOnlyBlock;
       const price=slot.limitPx??data.bar?.close,stop=slot.stopPx;
       const stopOK=Number.isFinite(price)&&price>0&&Number.isFinite(stop)&&stop>0&&!!sign&&(side==='long'?stop<price:stop>price);
-      const pos=stopOK&&this.equity>0&&this.riskUsd>0?calcPosition(this.equity,this.riskUsd,price,stop,this.maxPositionPct,this.status.max_order_qty||0):{qty:0,risk:0};
+      const riskBudget=slot.riskBudget??this.riskUsd;
+      const pos=stopOK&&this.equity>0&&riskBudget>0?calcPosition(this.equity,riskBudget,price,stop,this.maxPositionPct,this.status.max_order_qty||0):{qty:0,risk:0};
       const total=this.status.total_risk_usd,direction=side==='long'?this.status.long_risk_usd:this.status.short_risk_usd;
       const totalLimit=this.status.max_total_risk_usd,directionLimit=this.status.max_direction_risk_usd;
       const riskKnown=[total,direction,totalLimit,directionLimit].every(Number.isFinite)&&!!sign&&pos.qty>0;
-      const riskOK=riskKnown&&pos.risk<=this.riskUsd+1e-8&&(totalLimit===0||total+pos.risk<=totalLimit+1e-8)
+      const selection=this.entryRiskSelection(slot.requestedRiskUsd);
+      const riskOK=selection.valid&&riskKnown&&pos.risk<=riskBudget+1e-8&&(totalLimit===0||total+pos.risk<=totalLimit+1e-8)
         &&(directionLimit===0||direction+pos.risk<=directionLimit+1e-8);
       const directionMax=this.status.max_direction_positions||0,count=this.status.direction_position_counts?.[side];
       const countKnown=!!sign&&Number.isInteger(count)&&count>=0;
@@ -3465,71 +3705,92 @@ createApp({
         &&Number.isInteger(options.breakeven_minutes)&&options.breakeven_minutes>=1&&options.breakeven_minutes<=120
         &&['ema9_5m','st_1m_10_3'].includes(options.trailing_source));
       return [
-        {key:'candidate',label:'趋势前十候选',ok:!!candidate&&ranking==='trend',detail:candidate?'当前第 '+candidate.rank+' 名':'不在有效趋势榜'},
-        {key:'vwap_direction',label:'1分钟收盘价／VWAP',ok:aligned&&sign!==0&&fact.direction===sign&&candidate?.side===side,
-          detail:fact.known?'收盘 '+format(fact.close)+' / VWAP '+format(fact.vwap)+' · '+(fact.direction===1?'只做多':fact.direction===-1?'只做空':'相等不开仓'):'等待有效收盘价与VWAP'},
+        {key:'candidate',label:snapshot.entry_scope==='manual_all_symbols_v1'?'手动标的':'趋势前十候选',ok:!!candidate&&ranking==='trend'&&rootReady,detail:!rootReady?snapshot.reason||'候选准入数据未就绪':snapshot.entry_scope==='manual_all_symbols_v1'?'手动输入，不限前十榜单':candidate?'当前第 '+candidate.rank+' 名':'不在有效趋势榜'},
+        ...(userDirected?[{key:'manual_direction',label:'开仓方向',ok:!!sign,detail:sign?(side==='long'?'用户选择做多':'用户选择做空')+' · 指标方向仅供参考':'请选择做多或做空'}]:[{key:dc?'dc_direction':'vwap_direction',label:dc?'DC突破／区间方向':'1分钟收盘价／VWAP',ok:aligned&&sign!==0&&fact.direction===sign&&candidate?.side===side,
+          detail:dc?(fact.known?'DC '+fact.count+'次 · 位置'+format(fact.position)+' · '+(fact.direction===1?'只做多':'只做空'):'等待确认DC方向'):fact.known?'收盘 '+format(fact.close)+' / VWAP '+format(fact.vwap)+' · '+(fact.direction===1?'只做多':fact.direction===-1?'只做空':'相等不开仓'):'等待有效收盘价与VWAP'}]),
         {key:'policy',label:'候选订单设置',ok:policyReady,detail:policyReady?'使用页面顶部的实时保护设置':'请重启控制台或检查保本分钟数（1–120）'},
-        {key:'data',label:'个股行情时效',ok:confirmed&&quote.ready&&this.status.market_running!==false,
-          detail:this.status.market_running===false?'行情采集已停止':confirmed&&quote.ready?'个股确认有效 · 报价≤45秒':fact.reason||quote.reason||snapshot.reason||'等待个股有效确认数据'},
-        {key:'stop',label:'保护止损',ok:stopOK,detail:stopOK?(slot.manualStopMode==='vwap_sigma'?'1σ':'2×ATR / K线外')+' · '+format(stop):'等待方向正确的有效止损'},
-        {key:'risk',label:'预估风险预算',ok:!!riskOK,detail:riskKnown?'本笔$'+pos.risk+' · 总$'+format(total+pos.risk)+'/'+(totalLimit||'不限')+' · 同向$'+format(direction+pos.risk)+'/'+(directionLimit||'不限'):'等待数量、账户和风险数据'},
+        {key:'data',label:'个股行情时效',ok:subscription.ready,detail:subscription.detail||subscription.reason||'价格参考已就绪'},
+        {key:'price',label:'可用下单价',ok:quote.ready,detail:quote.ready?'定量参考价 '+format(quote.price):quote.reason},
+        ...(userDirected?[]:[{key:'confirmed',label:'确认方向数据',ok:confirmed,detail:confirmed?'确认数据与方向证据已对齐':fact.reason||priceFact.reason||snapshot.reason||'等待有效方向确认数据'}]),
+        {key:'session',label:'交易时段',ok:session.ready,detail:session.reason},
+        {key:'stop',label:'保护止损',ok:stopOK,detail:stopOK?(slot.manualStopMode==='vwap_sigma'?'1σ':'1×ATR / K线外')+' · '+format(stop):'等待方向正确的有效止损'},
+        {key:'risk',label:'预估风险预算',ok:!!riskOK,detail:!selection.valid?selection.reason:riskKnown?'本笔$'+pos.risk+' / 预算$'+riskBudget+' · 总$'+format(total+pos.risk)+'/'+(totalLimit||'不限')+' · 同向$'+format(direction+pos.risk)+'/'+(directionLimit||'不限'):'等待数量、账户和风险数据'},
         ...(directionMax>0?[{key:'direction_position',label:'单方向持仓名额',ok:countKnown&&count<directionMax,
           detail:countKnown?(side==='long'?'多头':'空头')+'已占用 '+count+'/'+directionMax+' 笔 · 挂单及平仓中占位，保本不释放':'等待服务端方向持仓笔数'}]:[]),
         ...(this.status.single_direction_only?[{key:'direction_consistency',label:'禁止多空并存',ok:oppositeKnown&&opposite===0,
           detail:!oppositeKnown?'等待当前未结束订单方向':opposite>0?'当前有'+(side==='long'?'空头':'多头')+opposite+'笔未结束订单，不能反向开仓':'无反向未结束订单；同向可多笔、同股可加仓'}]:[]),
-        {key:'position',label:'数量与仓位上限',ok:pos.qty>0,detail:pos.qty>0?pos.qty+'股 · 同股合计上限'+this.maxPositionPct+'%，发单前复核':'等待有效风险定量'},
+        {key:'position',label:'数量与仓位上限',ok:pos.qty>0,detail:pos.qty>0?pos.qty+'股 · 单笔≤'+this.maxPositionPct+'% · 同股累计不限':'等待有效风险定量'},
         {key:'account',label:'交易通道',ok:!!(this.status.connected||this.status.dry_run)&&!this.status.halted,
           detail:this.status.halted?'账户风控已暂停':this.status.dry_run?'模拟执行':this.status.connected?'TWS已连接':'等待TWS连接'},
       ];
     },
 
     calcSlot(slot, sideOverride = null) {
-      const data = this.market[slot.symbol];
+      const data = ['rhythm_market','market'].includes(slot.limitType)?this.manualPricingData(slot.symbol):this.market[slot.symbol];
       const restricted=!!this.status.candidate_entry_required;
-      const ranking=slot.candidateRanking||'trend',view=slot.candidateView||'mixed',snapshot=this.candidateSnapshotFor(ranking,view);
+      const ranking=slot.candidateRanking||'trend',view=slot.candidateView||'mixed',snapshot=this.manualEntrySnapshotFor(ranking,view,slot.candidateSort||'position');
       const candidate=(snapshot.rows||[]).find(r=>r.symbol===slot.symbol);
-      const stopMode=slot.stopMode||'atr_2';
+      const userDirected=this.userDirectedManual(snapshot);
+      const stopMode=slot.stopMode||'vwap_sigma';
       const minuteMarket = !restricted && slot.limitType === 'market' && this.status.manual_market_st_interval_seconds === 60;
-      const manualSide = !restricted && slot.limitType === 'market' && slot.manualDirection?.symbol === slot.symbol
+      const manualSide = userDirected?this.manualSelectedSide(slot,snapshot):!restricted && slot.limitType === 'market' && slot.manualDirection?.symbol === slot.symbol
         && ['long', 'short'].includes(slot.manualDirection.side) ? slot.manualDirection.side : null;
-      const marketDirectionMode = restricted?'candidate':manualSide ? 'manual' : 'st';
+      const marketDirectionMode = userDirected?'manual':restricted?'candidate':manualSide ? 'manual' : 'st';
       const empty = {
-        symbol: slot.symbol, limitType: slot.limitType,manualStopMode:stopMode,candidateRanking:ranking,candidateView:view,orderType:slot.orderType||'MKT',limitLevel:slot.limitLevel||'vwap',
+        symbol: slot.symbol, limitType: slot.limitType,manualStopMode:stopMode,candidateRanking:ranking,candidateView:view,candidateSort:slot.candidateSort||'position',orderType:slot.orderType||'MKT',limitLevel:slot.limitLevel||'vwap',
+        quoteView:this.manualQuoteView(slot.symbol),
+        requestedRiskUsd:this.entryRiskSelection(slot.riskBudget).requested,
+        riskBudget:this.entryRiskSelection(slot.riskBudget).budget,
         candidateOrder:slot.limitType==='rhythm_market'?this.candidateOrderOptions(slot):null,
         tdCount:Number.isSafeInteger(candidate?.td_count)?candidate.td_count:null,
+        manualUserDirection:userDirected,recommendedSide:candidate?.recommended_side??candidate?.side??null,
         minuteMarket, marketDirectionMode, stSide: null,
         side: null, close: null, limitPx: null, stopPx: null,
         qty: 0, amount: 0, risk: 0, equityRatio: 0, ready: false, chg: 0,
         trendState: null, divergence: null, stopDist: null, atr: null,
         fvgDir: null, fvgText: '—',
       };
+      const riskSelection=this.entryRiskSelection(slot.riskBudget);
+      if(!riskSelection.valid)return {...empty,blockReason:riskSelection.reason};
+      if(stopMode==='atr_1'&&this.status.candidate_entry_required&&!this.status.manual_stop_modes?.includes('atr_1'))
+        return {...empty,blockReason:'请重启控制台加载1×ATR手动止损'};
       if(stopMode==='vwap_sigma'&&!this.status.manual_stop_modes?.includes('vwap_sigma'))
         return {...empty,blockReason:'请重启控制台加载1σ手动止损'};
       if (slot.limitType === 'rhythm_market') {
         const now=new Date();
         const track=this.rhythmFrame?.tracks?.find(t=>t.symbol===slot.symbol);
         const sigma=candidate?.sigma??track?.points?.at(-1)?.[3];
-        const limitChoice=this.vwapLimitChoice(slot,candidate);
+        const selected=userDirected?this.manualSelectedSide(slot,snapshot):candidate?.side;
+        const limitChoice=this.vwapLimitChoice(slot,userDirected?{...candidate,side:selected}:candidate);
         const reference=empty.orderType==='LMT'?limitChoice.price:data?.bar?.close;
-        const plan=rhythmTradePreview(restricted?snapshot:this.rhythmFrame,slot.symbol,data,now.getTime()/1000,(side,atr)=>
+        let plan;
+        if(userDirected){
+          const stop=selected?this.manualStopPrice(data,selected,reference,stopMode,now,sigma):null;
+          const needsRails=empty.orderType==='LMT'||stopMode==='vwap_sigma';
+          const railsReady=!needsRails||this.vwapFactState(candidate?.direction_fact,now.getTime()/1000).ready;
+          const ready=!!(snapshot.ready&&candidate&&['long','short'].includes(selected)&&railsReady&&this.quoteEntryState(slot.symbol).ready
+            &&Number.isFinite(reference)&&reference>0&&Number.isFinite(stop)&&stop>0&&(selected==='long'?stop<reference:stop>reference));
+          plan={side:selected,close:data?.bar?.close,limitPx:reference,stopPx:stop,atr:data?.ts_c?.atr,sigma,ready,
+            blockReason:!snapshot.ready?snapshot.reason:!selected?'请选择做多或做空':!railsReady?'确认VWAP轨道未就绪，无法计算限价或1σ止损':ready?'':'等待有效价格与止损定量'};
+        }else plan=rhythmTradePreview(restricted?snapshot:this.rhythmFrame,slot.symbol,data,now.getTime()/1000,(side,atr)=>
           this.manualStopPrice(data,side,reference,stopMode,now,sigma),reference);
         if(empty.orderType==='LMT'&&!limitChoice.ready){plan.ready=false;plan.blockReason=limitChoice.reason;}
-        if(restricted&&(!snapshot.ready||!candidate||candidate.side!==plan.side)) {
-          plan.ready=false;plan.blockReason=snapshot.reason||'不在当前候选榜单或VWAP方向已变化';
+        if(restricted&&!userDirected&&(!snapshot.ready||!candidate||candidate.side!==plan.side)) {
+          plan.ready=false;plan.blockReason=snapshot.reason||(snapshot.entry_scope==='manual_all_symbols_v1'?'手动标的确认行情未就绪或VWAP方向已变化':'不在当前候选榜单或VWAP方向已变化');
         }
-        const admissionReason=this.candidateAdmissionReason(slot.symbol,plan.side,ranking,view);
+        const admissionReason=this.candidateAdmissionReason(slot.symbol,plan.side,ranking,view,slot.candidateSort||'position');
         if(admissionReason){plan.ready=false;plan.blockReason=admissionReason;}
         if(this.status.candidate_order_policy_version!==1||this.status.candidate_protection_live_version!==1){plan.ready=false;plan.blockReason='请重启控制台加载候选订单设置';}
-        if(!Number.isInteger(empty.candidateOrder.breakeven_minutes)||empty.candidateOrder.breakeven_minutes<1||empty.candidateOrder.breakeven_minutes>120){plan.ready=false;plan.blockReason='保本时间须为1–120分钟的整数';}
+        if(!Number.isInteger(empty.candidateOrder.breakeven_minutes)||empty.candidateOrder.breakeven_minutes<1||empty.candidateOrder.breakeven_minutes>120){plan.ready=false;plan.blockReason='保本时间须为1–10分钟的整数';}
         if(empty.candidateOrder.vwap_outside_only){
           const outside=this.candidateVwapState({...empty,...plan});
           if(!outside.ok){plan.ready=false;plan.blockReason='VWAP区间过滤：'+outside.detail;}
         }
-        if(!this.basicVwapEntry(snapshot)&&empty.candidateOrder.trailing_enabled&&empty.candidateOrder.trailing_source==='st_1m_10_3'){
+        if(!this.basicManualEntry(snapshot)&&empty.candidateOrder.trailing_enabled&&empty.candidateOrder.trailing_source==='st_1m_10_3'){
           const st=this.candidateStState({...empty,...plan});if(!st.ok){plan.ready=false;plan.blockReason='ST跟踪入场：'+st.detail;}
         }
-        const pos=plan.ready?calcPosition(this.equity,this.riskUsd,plan.limitPx,plan.stopPx,this.maxPositionPct,this.status.max_order_qty||0):{qty:0,amount:0,risk:0};
-        return {...empty,...plan,...pos,marketDirectionMode:restricted?'candidate':'rhythm',
+        const pos=plan.ready?calcPosition(this.equity,empty.riskBudget,plan.limitPx,plan.stopPx,this.maxPositionPct,this.status.max_order_qty||0):{qty:0,amount:0,risk:0};
+        return {...empty,...plan,...pos,marketDirectionMode:userDirected?'manual':restricted?'candidate':'rhythm',
           equityRatio:this.equity>0?+(pos.amount/this.equity*100).toFixed(1):0,
           stopDistPct:plan.limitPx&&plan.stopPx?+(Math.abs(plan.limitPx-plan.stopPx)/plan.limitPx*100).toFixed(2):null};
       }
@@ -3558,7 +3819,7 @@ createApp({
         ? (minuteAge >= 0 && minuteAge < 60 ? minuteSt?.direction : null)
         : ts.direction;
       const stSide = direction === 1 ? 'long' : (direction === -1 ? 'short' : null);
-      const side = restricted ? candidate?.side : sideOverride || manualSide || stSide;
+      const side = userDirected?manualSide:restricted ? candidate?.side : sideOverride || manualSide || stSide;
 
       let limitPx;
       if (slot.limitType === 'retest') {
@@ -3599,10 +3860,10 @@ createApp({
       if(restricted||stopMode==='vwap_sigma')stopPx=this.manualStopPrice(data,side,limitPx,stopMode,now,candidate?.sigma);
       // Production manual entries use the confirmed candidate direction.
       const ready = !!(side && limitPx && limitPx > 0 && stopPx && stopPx > 0
-        &&(!restricted||!this.candidateAdmissionReason(slot.symbol,side,ranking,view))
+        &&(!restricted||!this.candidateAdmissionReason(slot.symbol,side,ranking,view,slot.candidateSort||'position'))
         && (!minuteMarket || stSide)
         && (!opening || (side === 'long' ? stopPx < limitPx : stopPx > limitPx)));
-      const pos = ready ? calcPosition(this.equity, this.riskUsd, limitPx, stopPx, this.maxPositionPct, this.status.max_order_qty || 0) : { qty: 0, amount: 0, risk: 0 };
+      const pos = ready ? calcPosition(this.equity, empty.riskBudget, limitPx, stopPx, this.maxPositionPct, this.status.max_order_qty || 0) : { qty: 0, amount: 0, risk: 0 };
       // 资金占比 = 占用金额 / 净值（%）
       const equityRatio = this.equity > 0 && pos.amount > 0 ? +((pos.amount / this.equity) * 100).toFixed(1) : 0;
       // chg：距止损的距离（多头高于止损为正=绿，空头低于止损为正=绿）
@@ -3634,12 +3895,14 @@ createApp({
 
       return {
         symbol: slot.symbol,       // 下单需要
-        candidateRanking:ranking,candidateView:view,
+        quoteView:empty.quoteView,
+        requestedRiskUsd:empty.requestedRiskUsd,riskBudget:empty.riskBudget,
+        candidateRanking:ranking,candidateView:view,candidateSort:slot.candidateSort||'position',
         limitType: slot.limitType, // 下单需要
         minuteMarket, marketDirectionMode, stSide,
         side, close, limitPx, stopPx, atr,manualStopMode:stopMode,
         tdCount:Number.isSafeInteger(candidate?.td_count)?candidate.td_count:null,
-        blockReason:restricted?this.candidateAdmissionReason(slot.symbol,side,ranking,view):'',
+        blockReason:restricted?this.candidateAdmissionReason(slot.symbol,side,ranking,view,slot.candidateSort||'position'):'',
         qty: pos.qty, amount: pos.amount, risk: pos.risk,
         equityRatio, ready, chg, trendState, divergence, stopDist, stopDistPct,
         fvgDir, fvgText,
@@ -3870,14 +4133,21 @@ createApp({
       if (!slot.ready || !(slot.qty > 0)) return this.$message.warning('行情或风险定量未就绪，无法下单');
       const entryChecksPass=()=>{const failed=this.manualEntryChecks(slot).find(c=>!c.ok);if(failed)this.$message.warning(failed.label+'：'+failed.detail);return !failed;};
       if(!entryChecksPass())return;
+      const risk=this.entryRiskSelection(slot.requestedRiskUsd);
+      if(!risk.valid)return this.$message.warning(risk.reason);
+      const riskStillSelected=()=>slot.requestedRiskUsd==null||this.slots.some(s=>s.symbol===slot.symbol&&this.entryRiskSelection(s.riskBudget).requested===risk.requested);
+      if(!riskStillSelected())return this.$message.warning('本次风险金额已变更，请重新确认');
       const optionsStillSelected=()=>slot.limitType!=='rhythm_market'||this.slots.some(source=>
-        source.symbol===slot.symbol&&(source.candidateRanking||'trend')===(slot.candidateRanking||'trend')&&(source.candidateView||'mixed')===(slot.candidateView||'mixed')&&(source.orderType||'MKT')===(slot.orderType||'MKT')&&(source.limitLevel||'vwap')===(slot.limitLevel||'vwap')&&JSON.stringify(this.candidateOrderOptions(source))===JSON.stringify(slot.candidateOrder));
+        source.symbol===slot.symbol&&(source.candidateRanking||'trend')===(slot.candidateRanking||'trend')&&(source.candidateView||'mixed')===(slot.candidateView||'mixed')&&(source.candidateSort||'position')===(slot.candidateSort||'position')&&(source.orderType||'MKT')===(slot.orderType||'MKT')&&(source.limitLevel||'vwap')===(slot.limitLevel||'vwap')&&JSON.stringify(this.candidateOrderOptions(source))===JSON.stringify(slot.candidateOrder));
       if(!optionsStillSelected())return this.$message.warning('候选订单设置已变更，请重新确认');
       const manualChoice = slot.marketDirectionMode === 'manual'
         ? this.slots.find(source => source.symbol === slot.symbol)?.manualDirection : null;
-      const directionStillSelected = () => this.status.candidate_entry_required
-        ? !this.candidateAdmissionReason(slot.symbol,slot.side,slot.candidateRanking||'trend',slot.candidateView||'mixed')
-          &&this.slots.some(s=>s.symbol===slot.symbol&&(s.candidateRanking||'trend')===(slot.candidateRanking||'trend')&&(s.candidateView||'mixed')===(slot.candidateView||'mixed')&&(s.stopMode||'atr_2')===(slot.manualStopMode||'atr_2'))
+      const directionStillSelected = () => slot.manualUserDirection
+        ? !this.candidateAdmissionReason(slot.symbol,slot.side,slot.candidateRanking||'trend',slot.candidateView||'mixed',slot.candidateSort||'position')
+          &&this.slots.some(s=>s.symbol===slot.symbol&&this.manualSelectedSide(s)===slot.side&&(s.stopMode||'vwap_sigma')===(slot.manualStopMode||'vwap_sigma'))
+        : this.status.candidate_entry_required
+        ? !this.candidateAdmissionReason(slot.symbol,slot.side,slot.candidateRanking||'trend',slot.candidateView||'mixed',slot.candidateSort||'position')
+          &&this.slots.some(s=>s.symbol===slot.symbol&&(s.candidateRanking||'trend')===(slot.candidateRanking||'trend')&&(s.candidateView||'mixed')===(slot.candidateView||'mixed')&&(s.stopMode||'vwap_sigma')===(slot.manualStopMode||'vwap_sigma'))
         : slot.marketDirectionMode !== 'manual'
         || this.slots.some(source => source.symbol === slot.symbol && source.limitType === 'market'
           && source.manualDirection === manualChoice && manualChoice?.side === slot.side);
@@ -3886,30 +4156,34 @@ createApp({
       try {
         if (validate && !validate()) return;
         const ticker = slot.symbol.split(':').pop();
-        const reason = slot.limitType === 'rhythm_market' ? `${ticker} 候选推荐${slot.side === 'long' ? '做多' : '做空'} · ${slot.orderType==='LMT'?'限价 '+slot.limitPx:'市价'} · ${slot.manualStopMode==='vwap_sigma'?'1σ止损':'5分钟2×ATR/当前K线外止损'}`
+        const reason = slot.limitType === 'rhythm_market' ? `${ticker} ${slot.manualUserDirection?'用户选择':'候选推荐'}${slot.side === 'long' ? '做多' : '做空'} · ${slot.orderType==='LMT'?'限价 '+slot.limitPx:'市价'} · ${slot.manualStopMode==='vwap_sigma'?'1σ止损':'5分钟1×ATR/当前K线外止损'}`
           : (force && forceReason) ? `执意开仓：${forceReason}`
           : `${ticker} ${slot.side} ${slot.limitType} ${['market','rhythm_market'].includes(slot.limitType) ? '市价' : '限价'}`
             + (slot.marketDirectionMode === 'manual' ? ' · 已确认震荡行情，手动方向' : '');
         const body = {
           symbol: slot.symbol, side: slot.side, qty: slot.qty,
+          risk_usd:risk.requested,
           limit_px: slot.limitPx, stop_px: slot.stopPx,
           limit_type: slot.limitType === 'rhythm_market' ? (slot.orderType==='LMT'?'vwap_limit':'market') : slot.limitType, reason,
           vwap_limit_level:slot.limitLevel||'vwap',
           entry_mode: slot.limitType === 'rhythm_market' ? 'rhythm_atr' : 'default',
-          manual_stop_mode: slot.manualStopMode || 'atr_2',
+          manual_stop_mode: slot.manualStopMode || 'vwap_sigma',
           candidate_ranking: slot.candidateRanking || 'trend',
           candidate_view: slot.candidateView || 'mixed',
+          candidate_sort: slot.candidateSort || 'position',
           force,
           max_position_pct: this.maxPositionPct,
         };
         if(slot.candidateOrder)body.candidate_order={...slot.candidateOrder};
-        if (slot.limitType === 'market') {
+        if(slot.manualUserDirection){body.market_direction_mode='manual';body.range_direction_confirmed=false;}
+        else if (slot.limitType === 'market') {
           body.market_direction_mode = slot.marketDirectionMode || 'st';
           body.range_direction_confirmed = body.market_direction_mode === 'manual';
         }
         if (!await this.confirmSlowMarketEntry(body)) return;
         if (validate && !validate()) return;
         if(!entryChecksPass())return;
+        if(!riskStillSelected())return this.$message.warning('本次风险金额已变更，请重新确认');
         if(!optionsStillSelected())return this.$message.warning('候选订单设置已变更，请重新确认');
         if (!directionStillSelected()) return this.$message.warning('手动方向已变更，请重新确认下单');
         const r = await fetch('/api/lots/limit-stop', {
@@ -4103,17 +4377,49 @@ createApp({
       });
     },
     lotOpenTime(row) { return this.orderTime(row.entry_broker_time || row.entry_time); },
+    async previewRecordCleanup() {
+      if(this.demoMode)return;
+      this.recordCleanup={visible:true,loading:true,saving:false,candidates:[],blocked:[],selected:[]};
+      try {
+        const response=await fetch('/api/lots/cleanup-preview',{method:'POST',headers:this.tradeHeaders(true)});
+        this.checkWrite403(response);const result=await response.json();
+        if(!response.ok)throw Error(result.detail||'核对失败');
+        if(result.version!==1)throw Error('请重启控制台加载记录清理功能');
+        Object.assign(this.recordCleanup,{candidates:result.candidates||[],blocked:result.blocked||[]});
+      } catch(error){this.$message.error(error.message||String(error));}
+      finally{this.recordCleanup.loading=false;}
+    },
+    async applyRecordCleanup() {
+      const selected=this.recordCleanup.selected;
+      if(this.demoMode||!selected.length||this.recordCleanup.saving)return;
+      try {
+        await this.$confirm('将选中的 '+selected.length+' 笔记录按券商事实修正为已平仓或已撤销，保留全部历史。是否继续？','清理无仓记录',{type:'warning'});
+      } catch{return;}
+      this.recordCleanup.saving=true;
+      try {
+        const items=selected.map(row=>({lot_id:row.lot_id,plan_id:row.plan_id}));
+        const response=await fetch('/api/lots/cleanup',{method:'POST',headers:this.tradeHeaders(true),body:JSON.stringify({items})});
+        this.checkWrite403(response);const result=await response.json();
+        if(!response.ok)throw Error(result.detail||'清理失败');
+        this.recordCleanup.visible=false;this.$message.success('已核对并修正 '+result.cleaned.length+' 笔记录');
+        const updated=new Map((result.lots||[]).map(row=>[row.lot_id,row]));
+        this.lots=this.lots.map(row=>updated.get(row.lot_id)||row);
+      } catch(error){this.$message.error(error.message||String(error));}
+      finally{this.recordCleanup.saving=false;}
+    },
     lotExitReason(row) {
       if (row.state === 'CLOSED') return row.exit_reason ? this.exitReasonLabel(row.exit_reason) : '原因未记录';
       if (row.state === 'CLOSING') return '待成交确认：' + this.exitReasonLabel(row.close_reason);
       return '—';
     },
     exitReasonLabel(r) {
-      return { trail_stop: '跟踪保护止损成交', stop: '保护止损触发', manual: '用户手动平仓',
+      return { stop_widening_violation:'IBKR止损被放宽，退出该股票全部仓位', trail_stop: '跟踪保护止损成交', stop: '保护止损触发', manual: '用户手动平仓',
         candidate_timed_breakeven_stop:'定时保本退出（到期现价已越过成本）',
-        intelligent_timed_breakeven:'智能退出：定时保本到期，现价已越过成本',
-        intelligent_td_reverse_3:'智能退出：一分钟TD反向达到3',
-        intelligent_td_reverse_4:'智能退出：一分钟TD反向达到4',
+        intelligent_timed_breakeven:'智能保本：定时保本到期，现价已越过成本',
+        intelligent_ten_minute_breakeven:'智能保本：满十分钟强制保护',
+        intelligent_initial_risk_trailing:'智能保本：初始距离跟踪触发',
+        intelligent_td_reverse_3:'历史智能退出：一分钟TD反向达到3',
+        intelligent_td_reverse_4:'历史智能退出：一分钟TD反向达到4',
         candidate_st_trailing_flip:'ST跟踪止盈反向退出（已启用ST模式）',
         manual_stop: '用户退出策略组', manual_stop_close: '用户退出策略组',
         st_flip: 'ST转向自动平仓（历史规则）', trend_reverse: '策略方向反向退出（历史规则）',

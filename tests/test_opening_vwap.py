@@ -58,7 +58,7 @@ def test_only_armed_signal_submits_once_with_final_midpoint(monkeypatch):
         SYMBOL, 103, 101, "MKT",
     )
     assert kwargs["risk_ref_px"] == 102.8
-    assert kwargs["risk_usd"] == 1000.0 and kwargs["qty"] == 555
+    assert kwargs["risk_usd"] == 500.0 and kwargs["qty"] == 277
     assert next(row for row in svc.display(now[0]) if row["id"] == KEY)["status"] == "submitted"
 
 

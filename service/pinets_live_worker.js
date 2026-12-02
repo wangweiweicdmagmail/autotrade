@@ -5,25 +5,25 @@ const { createCalculator, getDefinition } = require('./pinets_runtime');
 const {stockSession}=require('./market_session');
 
 const version = require('../package-lock.json').packages['node_modules/pinets'].version;
-const fiveMinuteKeys = ['e9', 'e20', 'e7v2', 'golden', 'trend', 'fvg', 'smart', 'attack'];
+const fiveMinuteKeys = ['e9', 'e9pb', 'e20', 'e7v2', 'golden', 'trend', 'fvg', 'smart', 'attack'];
 const calculators = new Map();
 const sessions = new Map();
 
-parentPort.on('message', async ({ dataset, history, advance }) => {
+parentPort.on('message', async ({ dataset, history, advance, definitionOverrides }) => {
   const results = {};
   const errors = {};
   if ((history && !advance) || !sessions.has(dataset.symbol)) sessions.set(dataset.symbol, {});
   const byIndicator = sessions.get(dataset.symbol);
-  for (const key of dataset.indicatorKeys || (dataset.intervalSeconds === 60 ? ['vwap_pullback','opening_position'] : fiveMinuteKeys)) {
-    if (key === 'attack' && !dataset.daily?.length) continue;
+  for (const key of dataset.indicatorKeys || (dataset.intervalSeconds === 60 ? ['vwap_pullback','opening_position','st_consistency','dc_breakout'] : fiveMinuteKeys)) {
     try {
-      if (!calculators.has(key)) {
+      const calculatorKey=key==='attack'?key+':'+Boolean(dataset.daily?.length):key;
+      if (!calculators.has(calculatorKey)) {
         const inputs = key === 'attack'
-          ? { showLargeRange: false, showSmallRange: false, showOpening3Range: false }
+          ? { showLargeRange: false, showSmallRange: false, showOpening3Range: false,useDailyRange:Boolean(dataset.daily?.length) }
           : key === 'golden' ? { showLevels: false } : {};
-        calculators.set(key, createCalculator(getDefinition(key), { version, inputs }));
+        calculators.set(calculatorKey, createCalculator(definitionOverrides?.[key]??getDefinition(key), { version, inputs }));
       }
-      const calculate = calculators.get(key);
+      const calculate = calculators.get(calculatorKey);
       // Opening-range state resets every day. Keep the other models' full warm-up,
       // but avoid replaying 4000 prior-session bars for this independent observer.
       const cutoff=key==='opening_position'?stockSession(dataset.bars.at(-1).time,'regular').opening:null;

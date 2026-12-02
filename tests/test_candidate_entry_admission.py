@@ -89,6 +89,7 @@ def test_production_policy_reads_the_confirmed_cache_and_expires_without_rewriti
         raw={'version':1,'as_of':STAMP,'day':data['day'],'columns':['time'],'beta':list(BETA_SYMBOLS),
              'scoring':{'model':'opening15_midpoint_v7','version':7,'stock_session':'regular','pending':[],'ready':1,'eligible':1},
              'ranks':[{**r,'opening_position':r.get('opening_position',2)} for r in data['ranks']],'series':{SYM:row,**{r['symbol']:r for r in beta_tracks()}},'coverage':{'total':3,'aligned':3,'missing':[]}}
+        app.research._market_rhythm.market_session="regular"  # Explicit historical-session fixture.
         app.research._market_rhythm.expected_symbols={SYM,*BETA_SYMBOLS}
         raw['ranks'][0].update(opening_position=2,score=88,score_parts={'vwap':28,'slope':40,'classification':20},
                                classification_rate=1,classification_samples=15,ema9_slope_atr=.5)
@@ -111,6 +112,7 @@ def test_pending_scoring_batch_cannot_grant_new_entry_from_a_partial_top_ten(tmp
         raw={'version':1,'as_of':STAMP,'day':data['day'],'columns':['time'],'beta':list(BETA_SYMBOLS),
              'scoring':{'model':'opening15_midpoint_v7','version':7,'stock_session':'regular','pending':[{'symbol':'NASDAQ:MSFT'}],'ready':1,'eligible':2},
              'ranks':[{**r,'opening_position':r.get('opening_position',2)} for r in data['ranks']],'series':{SYM:row,**{r['symbol']:r for r in beta_tracks()}},'coverage':{'total':3,'aligned':3,'missing':[]}}
+        app.research._market_rhythm.market_session="regular"  # Explicit historical-session fixture.
         app.research._market_rhythm.expected_symbols={SYM,*BETA_SYMBOLS}
         (tmp_path/'market_rhythm.json').write_text(json.dumps(raw));app.collector._snapshot=market()
         assert not app.order_mgr.entry_admission(SYM,'long',NOW)['ok']
@@ -152,6 +154,8 @@ def test_candidate_change_before_broker_submission_blocks_without_unknown_accept
                                      else {'ok':False,'reason':'候选入场限制：排名已变化'})
     if stage=='risk_wait':
         async def pnl():allowed[0]=False;return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save
@@ -219,6 +223,8 @@ def test_td_dropping_below_threshold_before_submission_prevents_any_broker_order
     def drop():live[SYM]['rhythm_confirmed_1m']['vwap']=100
     if stage=='risk_wait':
         async def pnl():drop();return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save
@@ -284,6 +290,8 @@ def test_crossing_ema9_does_not_block_a_same_sign_td_order(tmp_path,stage):
     def cross():data[SYM]['ts']['ema_9']=101
     if stage=='risk_wait':
         async def pnl():cross();return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save
@@ -316,6 +324,8 @@ def test_vwap_midline_crossing_blocks_before_send(tmp_path,stage):
     def cross():live[SYM]['rhythm_confirmed_1m']['vwap']=101
     if stage=='risk_wait':
         async def pnl():cross();return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save

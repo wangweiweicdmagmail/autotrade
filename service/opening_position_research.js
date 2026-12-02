@@ -21,7 +21,7 @@ async function replayOpeningPositions({datasets,as_of,day}){
  for(const [symbol,data]of Object.entries(datasets)){
   if(REFERENCES.has(symbol))continue;
   try{
-   if(data.metadata?.session!=='regular')throw Error('研究输入必须明确为regular');
+   if(!['regular','extended'].includes(data.metadata?.session))throw Error('研究输入必须明确为regular或extended');
    const bars=data.bars.filter(b=>b.time>=opening&&b.time+60<=as_of).sort((a,b)=>a.time-b.time);
    if(new Set(bars.map(b=>b.time)).size!==bars.length||bars.some(b=>!valid(b)))throw Error('K线重复或OHLCV非法');
    const early=bars.filter(b=>b.time<opening+900),last=bars.at(-1);
@@ -45,7 +45,7 @@ async function replayOpeningPositions({datasets,as_of,day}){
     outside_range:last.close>p.opening_high?'above':last.close<p.opening_low?'below':'inside'});
   }catch(error){missing.push({symbol,reason:error.message});}
   try{
-   const series=calculateSeries(symbol,data.bars,as_of,[],{marketSession:'regular'}),p=scorePosition(series.points.at(-1),as_of);
+   const series=calculateSeries(symbol,data.bars,as_of,[],{marketSession:data.metadata?.session}),p=scorePosition(series.points.at(-1),as_of);
    if(series.issue||!p)throw Error(series.issue||'vwap_not_ready');
    vwapRanks.push({symbol,z:p.z,score:Math.abs(p.z),direction:p.direction_sign});
   }catch(error){vwapMissing.push({symbol,reason:error.message});}

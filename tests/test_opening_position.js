@@ -64,7 +64,7 @@ test('premarket and future prices never affect the fixed opening range or target
  const input=bars(),extra=[candle(OPEN-60,5000),...input,candle(OPEN+1200,6000),candle(OPEN+1260,7000)];
  const actual=await rank(extra),expected=await rank(input);near(actual.ranks[0].coordinate,expected.ranks[0].coordinate);
  const mixed=await calc(data([candle(OPEN-60,5000),...input]));near(mixed.at(-1).width,2);
- assert.equal((await rank(input,{metadata:{...metadata,session:'extended'}})).ranks.length,0);
+ near((await rank(input,{metadata:{...metadata,session:'extended'}})).ranks[0].coordinate,expected.ranks[0].coordinate);
 });
 
 test('session reset remains 09:30 Eastern across DST and never carries yesterday range',async()=>{

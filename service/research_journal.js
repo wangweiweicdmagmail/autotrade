@@ -16,14 +16,17 @@ function rankingRecord(frame){
       ||!Number.isInteger(c.aligned)||c.aligned<=0||c.aligned>c.total
       ||!Array.isArray(c.missing)||c.missing.length!==c.total-c.aligned)return null;
   }else if(c.aligned!==c.total||c.missing?.length||s.pending.length)return null;
-  const symbols=[...(frame.beta||[]),...Object.values(frame.rankings||{mixed:frame.ranks||[]}).flat().map(r=>r.symbol)];
+  if(Object.values(frame.sortings||{}).some(v=>!Array.isArray(v.scoring?.pending)||v.scoring.pending.length))return null;
+  const symbols=[...new Set([...(frame.beta||[]),...(frame.ranking_cohort?.excluded||[]).map(r=>r.symbol),...Object.values(frame.rankings||{mixed:frame.ranks||[]}).flat().map(r=>r.symbol),
+    ...Object.values(frame.sortings||{}).flatMap(v=>Object.values(v.rankings||{}).flat().map(r=>r.symbol))])];
   const context=Object.fromEntries(symbols.map(symbol=>{
     const series=frame.series?.[symbol],points=series?.points||[];
-    return [symbol,{point:points.findLast(p=>p[0]+60<=frame.as_of)||null,source:series?.source||null,
-      ...(series?.beta_ema9?{beta_ema9:series.beta_ema9}:{})}];
+    return [symbol,{issue:series?.issue||null,point:points.findLast(p=>p[0]+60<=frame.as_of)||null,source:series?.source||null,
+      ...(series?.beta_ema9?{beta_ema9:series.beta_ema9}:{}),...(series?.st_consistency?{st_consistency:series.st_consistency}:{}),...(series?.dc_breakout?{dc_breakout:series.dc_breakout}:{})}];
   }));
-  const payload={day:frame.day,as_of:frame.as_of,scoring:s,coverage:c,ranks:frame.ranks,...(frame.rankings?{rankings:frame.rankings}:{}),context,
-    ...(frame.ranking_session?{ranking_session:frame.ranking_session,universe:frame.universe}:{})};
+  const payload={day:frame.day,as_of:frame.as_of,scoring:s,coverage:c,ranks:frame.ranks,...(frame.rankings?{rankings:frame.rankings}:{}),...(frame.sortings?{sortings:frame.sortings}:{}),context,
+    ...(frame.ranking_session?{ranking_session:frame.ranking_session,universe:frame.universe}:{}),
+    ...(frame.ranking_cohort?{ranking_cohort:frame.ranking_cohort}:{})};
   return {...payload,batch_id:digest(payload),published_at:frame.generated_at};
 }
 function createResearchJournal(directory,{maxPending=2048,maxPendingBytes=32*1024*1024,onError=()=>{},clock=()=>Date.now()/1000}={}){

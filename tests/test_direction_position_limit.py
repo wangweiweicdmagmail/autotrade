@@ -1,4 +1,4 @@
-"""生产同向多笔，禁止多空并存；总预算2200/单笔1000，历史终态不占方向。"""
+"""生产同向多笔，禁止多空并存；总预算2200/单笔500，历史终态不占方向。"""
 
 import asyncio
 from dataclasses import replace
@@ -242,22 +242,27 @@ def test_competing_long_and_short_clients_cannot_both_submit(tmp_path):
     run(scenario())
 
 
-def test_same_stock_can_add_to_auto_positions_but_not_exceed_aggregate_cap(tmp_path):
+@pytest.mark.parametrize('side', ['long', 'short'])
+def test_same_stock_can_add_above_140_total_while_each_order_remains_capped(tmp_path, side):
     async def scenario():
         mgr = manager(tmp_path, direction_limit=0, single_direction_only=True)
         mgr.position_equity = lambda: 1000
-        first, error = await mgr.place_limit_stop_lot('NASDAQ:AAA', 'long', 10, 100, 99,
+        stop = lambda distance: 100-distance if side=='long' else 100+distance
+        first, error = await mgr.place_limit_stop_lot('NASDAQ:AAA', side, 10, 100, stop(1),
             signal_snapshot={'strategy_id': 'ema7_fixture'}, trader='auto')
         assert first is not None, error
-        addition, error = await mgr.place_limit_stop_lot('AAA', 'long', 4, 100, 98,
+        addition, error = await mgr.place_limit_stop_lot('AAA', side, 4, 100, stop(2),
             manual_entry=True, limit_type='market', entry_order_type='MKT')
         assert addition is not None and addition.lot_id != first.lot_id, error
-        assert first.filled_qty == 10 and addition.filled_qty == 4
-        rejected, error = await mgr.place_limit_stop_lot('AAA', 'long', 1, 100, 97,
+        further, error = await mgr.place_limit_stop_lot('AAA', side, 10, 100, stop(3),
             manual_entry=True, limit_type='vwap_limit')
-        assert rejected is None and '140%' in error
-        assert mgr.direction_position_counts() == {'long': 2, 'short': 0}
-        assert len(mgr._gw.calls) == 2
+        assert further is not None, error
+        assert sum(row.filled_qty for row in (first, addition, further))*100 == 2400
+        rejected, error = await mgr.place_limit_stop_lot('AAA', side, 15, 100, stop(4),
+            manual_entry=True, limit_type='vwap_limit')
+        assert rejected is None and '单笔140%' in error
+        assert mgr.direction_position_counts()[side] == 3
+        assert len(mgr._gw.calls) == 3
     run(scenario())
 
 
@@ -292,23 +297,23 @@ def test_single_direction_guard_applies_to_manual_auto_and_signal_orders(tmp_pat
     run(scenario())
 
 
-def test_current_production_configuration_blocks_opposite_positions(tmp_path):
+def test_current_production_configuration_allows_opposite_positions(tmp_path):
     async def scenario():
-        assert config.RISK_SINGLE_DIRECTION_ONLY is True
+        assert config.RISK_SINGLE_DIRECTION_ONLY is False
         mgr = manager(tmp_path, direction_limit=config.RISK_MAX_DIRECTION_POSITIONS,
             single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY)
         accepted,error=await mgr.place_limit_stop_lot('AAA','long',1,100,99)
         assert accepted is not None,error
-        rejected,error=await mgr.place_limit_stop_lot('BBB','short',1,100,101)
-        assert rejected is None and '不允许多空并存' in error
-        assert mgr.direction_position_counts() == {'long': 1, 'short': 0}
-        assert len(mgr._gw.calls) == 1
+        accepted,error=await mgr.place_limit_stop_lot('BBB','short',1,100,101)
+        assert accepted is not None,error
+        assert mgr.direction_position_counts() == {'long': 1, 'short': 1}
+        assert len(mgr._gw.calls) == 2
     run(scenario())
 
 
 def test_closed_history_quantities_are_not_current_positions_and_are_not_deleted(tmp_path):
     async def scenario():
-        mgr = manager(tmp_path, direction_limit=0, single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY)
+        mgr = manager(tmp_path, direction_limit=0, single_direction_only=True)
         for i in range(78):
             seed = lot('CLOSED', 'short', filled=100)
             seed.lot_id = f'history-{i}'; seed.close_filled_qty = 100
@@ -325,37 +330,82 @@ def test_closed_history_quantities_are_not_current_positions_and_are_not_deleted
 
 
 @pytest.mark.parametrize('side',['long','short'])
-def test_production_2200_budget_allows_two_1000_additions_and_blocks_a_third(tmp_path,side):
+def test_production_1200_budget_allows_two_500_additions_and_blocks_a_third(tmp_path,side):
     async def scenario():
-        assert config.RISK_PER_TRADE_USD==1000
-        assert config.RISK_MAX_TOTAL_RISK_USD==config.RISK_MAX_DIRECTION_RISK_USD==2200
+        assert config.RISK_PER_TRADE_USD==500
+        assert config.RISK_MAX_TOTAL_RISK_USD==config.RISK_MAX_DIRECTION_RISK_USD==1200
         mgr=manager(tmp_path,direction_limit=config.RISK_MAX_DIRECTION_POSITIONS,
             single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY,direction_risk=config.RISK_MAX_DIRECTION_RISK_USD)
+        from dataclasses import replace
+        mgr._risk.cfg=replace(mgr._risk.cfg,max_total_risk_usd=config.RISK_MAX_TOTAL_RISK_USD)
         stop=lambda price:price-10 if side=='long' else price+10
-        first,error=await mgr.place_limit_stop_lot('AAA',side,100,100,stop(100),risk_usd=1000,manual_entry=True)
-        assert first is not None,error
-        second,error=await mgr.place_limit_stop_lot('AAA',side,100,101,stop(101),risk_usd=1000,manual_entry=True)
-        assert second is not None and second.lot_id!=first.lot_id,error
-        assert first.init_risk_usd==second.init_risk_usd==1000
-        assert mgr.risk_exposure()['total']==2000
-        rejected,error=await mgr.place_limit_stop_lot('BBB',side,100,102,stop(102),risk_usd=1000)
+        lots=[]
+        for i in range(2):
+            lot,error=await mgr.place_limit_stop_lot('AAA',side,50,100+i,stop(100+i),risk_usd=500,manual_entry=True)
+            assert lot is not None,error
+            assert lot.init_risk_usd==500
+            lots.append(lot)
+        assert len({lot.lot_id for lot in lots})==2
+        assert mgr.risk_exposure()['total']==1000
+        rejected,error=await mgr.place_limit_stop_lot('BBB',side,50,104,stop(104),risk_usd=500)
         assert rejected is None and '总风险敞口' in error
         assert len(mgr._gw.calls)==2
-        first.stop_px=first.avg_fill
-        third,error=await mgr.place_limit_stop_lot('CCC',side,100,103,stop(103),risk_usd=1000)
-        assert third is not None,error
-        assert mgr.risk_exposure()['total']==2000
+        lots[0].stop_px=lots[0].avg_fill
+        added,error=await mgr.place_limit_stop_lot('CCC',side,50,105,stop(105),risk_usd=500)
+        assert added is not None,error
+        assert mgr.risk_exposure()['total']==1000
         opposite='short' if side=='long' else 'long'
-        rejected,error=await mgr.place_limit_stop_lot('DDD',opposite,1,100,101 if opposite=='short' else 99)
-        assert rejected is None and '不允许多空并存' in error
+        opposite_lot,error=await mgr.place_limit_stop_lot('DDD',opposite,1,100,101 if opposite=='short' else 99)
+        assert opposite_lot is not None,error
+        assert mgr.risk_exposure()['total']==1001
     run(scenario())
 
 
 def test_2200_total_budget_allows_exact_boundary_and_rejects_excess(tmp_path):
-    gate=manager(tmp_path,direction_limit=0,single_direction_only=True,direction_risk=config.RISK_MAX_DIRECTION_RISK_USD)._risk
+    gate=manager(tmp_path,direction_limit=0,single_direction_only=True,direction_risk=2200)._risk
     request=dict(symbol='AAA',side='long',entry=100,stop=90,qty=100,risk_usd=1000,
         open_positions=2,open_direction_positions=2,open_opposite_positions=0,
         open_risk_usd=1200,open_direction_risk_usd=1200)
     assert gate.check_new_order(**request)[0]
     allowed,error=gate.check_new_order(**{**request,'open_risk_usd':1200.01,'open_direction_risk_usd':1200.01})
     assert not allowed and '总风险敞口' in error
+
+
+@pytest.mark.parametrize('side', ['long', 'short'])
+def test_aggregate_position_can_exceed_140_but_2200_risk_budget_still_blocks(tmp_path, side):
+    async def scenario():
+        mgr=manager(tmp_path,direction_limit=0,single_direction_only=True,direction_risk=2200)
+        mgr.position_equity=lambda:100000
+        stop=lambda px:px-.5 if side=='long' else px+.5
+        lots=[]
+        for i in range(4):
+            row,error=await mgr.place_limit_stop_lot('AAA',side,1000,100+i,stop(100+i),
+                risk_usd=500,manual_entry=True,limit_type='market',entry_order_type='MKT')
+            assert row is not None,error
+            lots.append(row)
+        assert sum(row.filled_qty*row.avg_fill for row in lots)>140000
+        assert mgr.risk_exposure()['total']==2000
+        rejected,error=await mgr.place_limit_stop_lot('AAA',side,1000,104,stop(104),
+            risk_usd=500,manual_entry=True,limit_type='market',entry_order_type='MKT')
+        assert rejected is None and '总风险敞口' in error
+        assert len(mgr._gw.calls)==4
+    run(scenario())
+
+
+def test_mixed_directions_share_the_1200_budget_without_risk_netting(tmp_path, console_app):
+    from dataclasses import replace
+    assert not console_app.risk_gate.cfg.single_direction_only
+    assert run(console_app.snapshot.build_snapshot())['status']['single_direction_only'] is False
+    async def scenario():
+        mgr=manager(tmp_path,direction_limit=config.RISK_MAX_DIRECTION_POSITIONS,
+            single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY,direction_risk=config.RISK_MAX_DIRECTION_RISK_USD)
+        mgr._risk.cfg=replace(mgr._risk.cfg,max_total_risk_usd=config.RISK_MAX_TOTAL_RISK_USD)
+        for symbol,side,stop in [('AAA','long',90),('BBB','short',110)]:
+            row,error=await mgr.place_limit_stop_lot(symbol,side,50,100,stop,risk_usd=500)
+            assert row is not None,error
+        assert mgr.risk_exposure()['total']==1000
+        assert mgr.risk_exposure()['long']==mgr.risk_exposure()['short']==500
+        rejected,error=await mgr.place_limit_stop_lot('CCC','long',50,100,90,risk_usd=500)
+        assert rejected is None and '总风险敞口' in error
+        assert len(mgr._gw.calls)==2
+    run(scenario())

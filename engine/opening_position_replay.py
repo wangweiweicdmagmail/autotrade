@@ -6,13 +6,14 @@ import hashlib
 import json
 from pathlib import Path
 
-from engine.ranking_replay import cached_input, day_bounds
+from engine.ranking_replay import cached_input, day_bounds, stock_session
 from engine.research_archive import envelope
 from engine.research_calendar import ET
 from engine.research_store import ResearchStore, digest
 
 
-def opening_position_inputs(store, day, time_et, symbols, default_symbols=()):
+def opening_position_inputs(store, day, time_et, symbols, default_symbols=(), *, market_session=None):
+    market_session = stock_session(market_session)
     plan, _, _ = day_bounds(day)
     at = int(datetime.strptime(day+' '+time_et, '%Y-%m-%d %H:%M').replace(tzinfo=ET).timestamp())
     if not plan['regular_open']+900 <= at <= plan['regular_close']:
@@ -22,28 +23,28 @@ def opening_position_inputs(store, day, time_et, symbols, default_symbols=()):
         if symbol in default_symbols:
             continue
         try:
-            minute, rows, _ = cached_input(store, symbol, '1m', 'regular', day)
+            minute, rows, _ = cached_input(store, symbol, '1m', market_session, day)
             if not minute:
-                raise ValueError('missing_regular_1m_series')
+                raise ValueError('missing_'+market_session+'_1m_series')
             bars = [{k:b[k] for k in ('time','open','high','low','close','volume')}
-                    for b in rows if plan['regular_open'] <= b['time'] and b['close_time'] <= at]
+                    for b in rows if b['close_time'] <= at]
             data = {'bars':bars, 'metadata':{k:minute[k] for k in ('timezone','minmove','pricescale','type','session')}}
             identities = [minute['id']]
-            five, rows, _ = cached_input(store, symbol, '5m', 'regular', day)
+            five, rows, _ = cached_input(store, symbol, '5m', market_session, day)
             if five:
                 data['five_bars'] = [{k:b[k] for k in ('time','open','high','low','close','volume')}
-                                     for b in rows if plan['regular_open'] <= b['time'] and b['close_time'] <= at]
+                                     for b in rows if b['close_time'] <= at]
                 identities.append(five['id'])
             datasets[symbol] = data
             sources[symbol] = {'series_ids':identities, 'input_digest':digest(data),
                                'minute_rows':len(bars), 'five_rows':len(data.get('five_bars', []))}
         except ValueError as error:
             missing.append({'symbol':symbol, 'reason':str(error)})
-    return {'day':day, 'as_of':at, 'datasets':datasets, 'sources':sources, 'missing':missing}
+    return {'day':day, 'as_of':at, 'market_session':market_session, 'datasets':datasets, 'sources':sources, 'missing':missing}
 
 
-async def rank_opening_positions(store, day, time_et, symbols, default_symbols=()):
-    inputs = opening_position_inputs(store, day, time_et, symbols, default_symbols)
+async def rank_opening_positions(store, day, time_et, symbols, default_symbols=(), *, market_session=None):
+    inputs = opening_position_inputs(store, day, time_et, symbols, default_symbols, market_session=market_session)
     root = Path(__file__).resolve().parents[1]
     process = await asyncio.create_subprocess_exec('node', str(root/'service/opening_position_research.js'),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)

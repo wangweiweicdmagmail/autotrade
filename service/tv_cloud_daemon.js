@@ -13,11 +13,19 @@ const { chartRetryReason, retryDelay } = require('./chart_health.js');
 const { breakoutContext, historicalBreakoutContext } = require('./candle_metrics.js');
 const {PINE_MODELS,definitions,clearOutputs,localSnapshot}=require('./local_snapshot');
 const { BAR_LIMIT, createLocalIndicators, candle } = require('./pinets_live');
+const {createMinuteIndicators}=require('./minute_indicators');
+const {buildMinuteView,fiveMinutes,nextDailyAnchor,valid:validMinute}=require('./minute_candles');
+const {createDemandQuotes}=require('./demand_quotes');
+const {executionView,createQuotePriceEvents}=require('./quote_execution');
 const { calculateVwap1m, candidateProtectionSnapshot, createVwapMinuteBatch, openingVwapSnapshot } = require('./vwap_1m');
 const { BETA, REFERENCES, createMarketRhythm, minuteSubscriptionOptions } = require('./market_rhythm');
 const { startIpoWatch } = require('./ipo_watch');
 const {STOCK_SESSION,MINUTE_HISTORY}=require('./market_session');
+const {createRankingObservers}=require('./ranking_observer');
+const {createMinuteRepair}=require('./minute_repair');
+const {fetchChart}=require('./history_bars');
 
+const {createTickTransport}=require('./tick_transport');
 const PUSH_INTERVAL_MS = 1000;      // 输出节流：每秒一次
 const {createResearchJournal,digest:researchDigest}=require('./research_journal');
 const HEARTBEAT_MS = 30000;         // 心跳：每 30s
@@ -78,24 +86,25 @@ async function main() {
     try{
     const series=args.symbols.flatMap(symbol=>{
       const session=defaultSessionSymbols.has(symbol)?'default':marketSession;
-      return [{symbol,interval:'5m',session},{symbol,interval:'1d',session:session==='default'?'default':'regular'},
-        ...(!defaultSessionSymbols.has(symbol)||BETA.includes(symbol)?[{symbol,interval:'1m',session}]:[])];
+      return [{symbol,interval:'1m',session},{symbol,interval:'5m',session,derived_from:'1m'},
+        {symbol,interval:'1d',session:session==='default'?'default':'regular',derived_from:'1m'}];
     });
-    research.append('configuration',{symbols:args.symbols,series,market_session:marketSession});
+    research.append('configuration',{symbols:args.symbols,series,market_session:marketSession,input_contract:'closed_minute_v1',derived_intervals:['5m','1d']});
     const {getDefinition}=require('./pinets_runtime');
-    research.append('definition',{models:[...definitions.map(d=>getDefinition(({ts:'trend',ss:'smart'})[d.key]||d.key)),getDefinition('opening_position')],
+    research.append('definition',{models:[...definitions.map(d=>getDefinition(({ts:'trend',ss:'smart'})[d.key]||d.key)),getDefinition('opening_position'),getDefinition('st_consistency')],
       registry:JSON.parse(fs.readFileSync(path.join(__dirname,'pine_strategies.json'),'utf8')),
       dependency_lock:fs.readFileSync(path.join(__dirname,'..','package-lock.json'),'utf8'),
       scoring_source:fs.readFileSync(path.join(__dirname,'rhythm_score.js'),'utf8'),
       perception_source:fs.readFileSync(path.join(__dirname,'market_rhythm.js'),'utf8')});
     }catch(error){console.error('[research-archive] 版本记录失败:',error.message);}
   }
-  function archiveBars(symbol,interval,session,rows,infos){
+  function archiveBars(symbol,interval,session,rows,infos,source='subscription'){
     if(!args['research-spool'])return;
     try{
     research.observeBars({symbol,resolved_symbol:infos.full_name||infos.pro_name||symbol,interval,session,
       provider:'tradingview',adjustment:'splits',timezone:infos.timezone||'unknown',
-      minmove:infos.minmov??infos.minmove??null,pricescale:infos.pricescale??null,type:infos.type||'unknown'},rows);
+      input_contract:'closed_minute_v1',...(source==='derived_1m_v1'?{derived_from:'1m',aggregation_version:'derived_1m_v1'}:{}),
+      minmove:infos.minmov??infos.minmove??null,pricescale:infos.pricescale??null,type:infos.type||'unknown'},rows,Date.now()/1000,source);
     }catch(error){console.error('[research-archive] K线记录失败:',error.message);}
   }
   const rhythm = args['rhythm-cache'] ? createMarketRhythm({
@@ -111,7 +120,7 @@ async function main() {
     type: 'indicator_startup', loaded, total, ...event,
   }) + '\n');
   const localErrors = new Map();
-  const local = createLocalIndicators({
+  const local = createMinuteIndicators({
     onReady(key, count) {
       loaded = count;
       report({ name: key, source: 'pinets', tv_study_subscriptions: 0 });
@@ -125,9 +134,23 @@ async function main() {
       }
     },
   });
-  const minuteLocal = createLocalIndicators({
-    intervalSeconds: 60, barLimit: MINUTE_HISTORY, minBars: 10, workers: 2,
-    onResult(symbol,{outputs}) { rhythm?.observeOpeningPosition(symbol,outputs.opening_position?.[1]??null,Date.now()/1000); },
+  const tickTransport=createTickTransport({output:process.stdout,
+    acknowledged:process.env?.AUTOTRADE_TICK_ACK==='1',
+    onError:error=>console.error('[tick-transport]',error.message)});
+  let demandQuotes=null;
+  const pendingQuoteControls=[];
+  if(process.env?.AUTOTRADE_TICK_ACK==='1'){
+    const control=require('node:readline').createInterface({input:process.stdin});
+    control.on('line',line=>{
+      if(line.length>1024)return;
+      try{const message=JSON.parse(line);if(message.type==='quote_lease'){
+        if(demandQuotes)demandQuotes.request(message);
+        else if(pendingQuoteControls.length<512)pendingQuoteControls.push(message);
+      }else tickTransport.acknowledge(message);}catch(_){}
+    });
+  }
+  const minuteLocal = createMinuteIndicators({
+    intervalSeconds: 60, barLimit: MINUTE_HISTORY, minBars: 10, workers: 2, indicatorKeys:['vwap_pullback'],
     onError(symbol, key, error) {
       const id = symbol + '/' + key;
       const now = Date.now();
@@ -136,6 +159,15 @@ async function main() {
       console.error(`[${id}] local_indicator_error: ${error}`);
     },
   });
+  // Ranking observers consume only closed candles up to the cash-session
+  // cutoff. Realtime VWAP strategy output above keeps its original input.
+  const rankingLocal = rhythm ? createRankingObservers({rhythm,
+    onError(symbol,key,error){
+      const id=symbol+'/'+key,now=Date.now();
+      if(now-(localErrors.get(id)||0)<30000)return;
+      localErrors.set(id,now);console.error(`[${id}] ranking_indicator_error: ${error}`);
+    },
+  }) : null;
   const client = await createMarketClient(TradingView, creds);
 
   const connectionTimer = setTimeout(() => {
@@ -161,158 +193,158 @@ async function main() {
 
   const state = {};
   const entries = {};   // symbol -> K线会话、本地计算上下文和重建状态
+  const minuteRepair=createMinuteRepair({
+    cachePath:args['rhythm-cache']?args['rhythm-cache']+'.minute-repair.json':null,
+    fetch:(symbol,options)=>fetchChart(client,symbol,options),
+    onStatus:status=>rhythm?.observeRepairStatus(status,Date.now()/1000),
+    onRepair:(symbol,rows,infos)=>{
+      archiveBars(symbol,'1m',infos.subsession_id,rows,infos,'live_gap_backfill');
+      if(entries[symbol])entries[symbol].minuteKey=null;
+      entries[symbol]?.minuteWork?.notify();
+      console.error(`[minute-repair/${symbol}] 已核实补回 ${rows.length} 根收盘分钟，重算本地指标`);
+    },
+  });
 
+  const quoteRows=new Map(),quoteViews=new Map();
+  function executionSnapshot(symbol){
+    const raw=localSnapshot(local,symbol,state[symbol]);
+    const entry=entries[symbol],minute=entry.minuteRaw?minuteLocal.snapshot(symbol,entry.minuteRaw):null;
+    if(minute){raw.market_1m={...minute.base,price_observed_at:null};
+      raw.vwap_pullback=minute.outputs.vwap_pullback?.[0]??{};
+      raw.vwap_pullback_c=minute.outputs.vwap_pullback?.[1]??{};}
+    return raw;
+  }
+  const priceEvents=createQuotePriceEvents(event=>process.stdout.write(JSON.stringify(event)+'\n'));
+  demandQuotes=createDemandQuotes(client,{symbols:args.symbols,
+    onState:(symbol,event,details)=>console.error(`[quote/${symbol}] ${event} ${JSON.stringify(details)}`),
+    sessionFor:symbol=>defaultSessionSymbols.has(symbol)?'default':marketSession,
+    onError:(symbol,error)=>console.error(`[quote/${symbol}] ${String(error).slice(0,150)}`),
+    emit:message=>{
+      process.stdout.write(JSON.stringify(message)+'\n');
+      if(message.type==='quote_reset'){quoteRows.delete(message.symbol);quoteViews.delete(message.symbol);priceEvents.reset(message.symbol);return;}
+      if(!(message.price>0))return;
+      const symbol=message.symbol,previous=quoteRows.get(symbol),entry=entries[symbol];
+      if(previous&&message.price_time<previous.price_time)return;
+      quoteRows.set(symbol,message);
+      if(previous&&message.price_time===previous.price_time&&message.price===previous.price)return;
+      if(!entry||!state[symbol]?.bar)return;
+      const raw=executionSnapshot(symbol);
+      const prior=quoteViews.get(symbol)?.bar;
+      if(prior?.time===raw.bar?.time)raw.bar={...raw.bar,
+        high:Math.max(raw.bar.high,prior.high),low:Math.min(raw.bar.low,prior.low)};
+      quoteViews.set(symbol,executionView(raw,message,previous));
+      priceEvents.observe(symbol,raw,message,previous,chartSession(entry.chart.infos,entry.requestedSession,entry.sessionError));
+    }});
+  for(const command of pendingQuoteControls)demandQuotes.request(command);
+  pendingQuoteControls.length=0;
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   function spawnChart(symbol, rebuilds = 0) {
     const chart = new client.Session.Chart();
     const requestedSession = defaultSessionSymbols.has(symbol) ? 'default' : marketSession;
     const snapshot = state[symbol] = {};
     for (const definition of definitions) clearOutputs(snapshot, definition);
-    const entry = entries[symbol] = {
-      chart, requestedSession,
-      createdAt: Date.now(), rebuilds, rebuilding: false, gaveUp: false,
+    const entry = entries[symbol] = {chart,minuteChart:chart,requestedSession,
+      createdAt:Date.now(),rebuilds,rebuilding:false,gaveUp:false,anchors:[],daily:[]};
+    const updatePrices=createPriceUpdater(closedAtrSma10);
+    local.reset(symbol);minuteLocal.reset(symbol);rankingLocal?.reset(symbol);minuteRepair.reset(symbol);
+    quoteViews.delete(symbol);priceEvents.reset(symbol);
+    const processMinutes=()=>{
+      if(entries[symbol]!==entry||entry.gaveUp||!chart.periods.length)return;
+      const now=Date.now()/1000;
+      const liveRows=chart.periods.slice(0,MINUTE_HISTORY).reverse().map(candle);
+      const signature=JSON.stringify([liveRows.filter(b=>b.time+60<=now),entry.anchors.map(b=>b.time)]);
+      if(signature===entry.minuteKey)return;
+      const rows=requestedSession==='default'?liveRows:minuteRepair.observe(symbol,liveRows,chart.infos,requestedSession);
+      const view=buildMinuteView(rows,now,{session:requestedSession,anchors:entry.anchors,timezone:chart.infos.timezone});
+      if(view.minutes.length<2||!view.five.length)return;
+      entry.minuteKey=signature;entry.confirmedThrough=view.watermark;
+      entry.daily=view.daily;entry.dailyCoverage=view.coverage;
+      if(args['research-spool']){
+        const reference={symbol,daily:view.daily.map((b,i)=>i===view.daily.length-1?{time:b.time}:b),
+          session_anchors:entry.anchors,daily_coverage:view.coverage,input_contract:'closed_minute_v1'};
+        const key=researchDigest(reference);
+        if(researchDailyKeys.get(symbol)!==key&&research.append('reference',reference))researchDailyKeys.set(symbol,key);
+      }
+      archiveBars(symbol,'1m',requestedSession,view.minutes,chart.infos);
+      archiveBars(symbol,'5m',requestedSession,view.closedFive,chart.infos,'derived_1m_v1');
+      const dailySession=requestedSession==='default'?'default':'regular';
+      archiveBars(symbol,'1d',dailySession,view.daily.filter(b=>b.coverage.complete),chart.infos,'derived_1m_v1');
+      const periods=[...view.five].reverse().map(b=>({...b,max:b.high,min:b.low})),calcBar=periods[0],calcPrevious=periods[1];
+      updatePrices(snapshot,periods,calcBar.time+300<=view.watermark);
+      const lastComplete=view.closedFive.at(-1),previousComplete=view.closedFive.at(-2);
+      // This execution envelope may contain the forming source candle, but it
+      // is never fed to indicators or archived as a closed bar.
+      const executionBar={...fiveMinutes(liveRows.filter(validMinute)).at(-1),
+        candle_extremes_valid:validMinute(liveRows.at(-1))};
+      Object.assign(snapshot,{bar:executionBar,bar_c:lastComplete??null,bar_c2:previousComplete??null,
+        calculation_bar:calcBar,confirmed_through:view.watermark,data_mode:'closed_minute_v1',
+        price_tick_size:(chart.infos.minmov??chart.infos.minmove)/chart.infos.pricescale,
+        minute_confirmed_at:view.watermark,price_observed_at:null});
+      snapshot.breakoutChartPeriods=[executionBar,...[...view.closedFive].reverse()].map(b=>({...b,max:b.high,min:b.low}));
+      local.observe(symbol,periods,chart.infos,{...snapshot,bar:calcBar,bar_c:calcPrevious},entry.daily,entry.minuteReceivedAt*1000);
+      entry.minuteRaw={bar:liveRows.at(-1),bar_c:view.minutes.at(-1),bar_c2:view.minutes.at(-2),
+        calculation_bar:view.minutes.at(-1),confirmed_through:view.watermark,price_observed_at:null};
+      const minutePeriods=[...view.minutes].reverse();
+      minuteLocal.observe(symbol,minutePeriods,chart.infos,{bar:view.minutes.at(-1),bar_c:view.minutes.at(-2)},[],entry.minuteReceivedAt*1000);
+      const anchorReady=requestedSession!=='default'||entry.anchors.length&&
+        liveRows.at(-1).time<nextDailyAnchor(entry.anchors.at(-1).time,chart.infos.timezone);
+      if(anchorReady)rhythm?.observe(symbol,view.minutes,now,previousRegularRange(entry.daily,view.minutes.at(-1).time,
+        {anchors:requestedSession==='default'?entry.anchors:undefined}),
+        requestedSession==='default'?entry.anchors:entry.daily,entry.minuteReceivedAt);
+      else if(requestedSession==='default'){rhythm?.reset(symbol);entry.refreshAnchors?.();}
+      if(requestedSession!=='default'){
+        entry.vwap1m=calculateVwap1m(view.minutes,{marketSession});
+        entry.candidateSt1m=candidateProtectionSnapshot(view.minutes,now,{marketSession});
+        entry.vwapOpening=openingVwapSnapshot(view.minutes,now,{marketSession});
+        vwapMinuteBatch.observe(symbol,entry.vwap1m);
+        rankingLocal?.observe(symbol,view.minutes,chart.infos,entry.minuteReceivedAt);
+      }
+      entry.rhythmPrice1m={bar:view.minutes.at(-1),price_observed_at:null};
     };
-    const updatePrices = createPriceUpdater(closedAtrSma10);
-    if (local) local.reset(symbol);
-    rhythm?.reset(symbol);
-    const submitLocal = () => local?.observe(symbol, chart.periods, chart.infos, snapshot, entry.daily);
-    chart.onUpdate((changes) => {
-      if (entries[symbol] !== entry || entry.gaveUp || !isPriceUpdate(changes)) return;
-      const periods = chart.periods;
-      if (!periods.length) return;
-      entry.sessionError = null;
-      if (!chartSession(chart.infos, requestedSession).accepted) return;
-      entry.rebuilding = false;
-      archiveBars(symbol,'5m',requestedSession,[...periods].reverse().map(candle),chart.infos);
-      updatePrices(snapshot, periods.slice(0, 200));
-      if (local) local.observe(symbol, periods, chart.infos, snapshot, entry.daily);
+    entry.minuteWork=createCoalescedUpdater(processMinutes,{onError:error=>{
+      entry.minuteKey=null;console.error(`[minute/${symbol}] calculation_error: ${error.message}`);
+    }});
+    chart.onUpdate(changes=>{
+      if(entries[symbol]!==entry||entry.gaveUp||!isPriceUpdate(changes)||!chart.periods.length)return;
+      if(!chartSession(chart.infos,requestedSession).accepted)return;
+      entry.sessionError=null;entry.rebuilding=false;entry.minuteReceivedAt=Date.now()/1000;
+      const current=candle(chart.periods[0]),priceKey=JSON.stringify(current);
+      if(validMinute(current)&&current.time<=entry.minuteReceivedAt&&entry.minuteReceivedAt<current.time+60&&priceKey!==entry.minutePriceKey){
+        entry.minutePriceKey=priceKey;
+        process.stdout.write(JSON.stringify({type:'minute_price',contract:1,symbol,source:'tv_1m_update',
+          ...current,observed_at:entry.minuteReceivedAt})+'\n');
+      }
+      clearTimeout(entry.retryTimer);
+      // Only a new closed minute / historical revision reaches processMinutes.
+      // The timer also finalizes the last session candle without waiting for a
+      // trade in the following minute. Later source revisions are versioned.
+      entry.minuteWork.notify(chart.periods[0].time*1000);
+      clearTimeout(entry.boundaryTimer);
+      const next=Math.max(Date.now()+1000,(chart.periods[0].time+60)*1000+1000);
+      entry.boundaryTimer=setTimeout(()=>entry.minuteWork.notify(),next-Date.now());
+      entry.boundaryTimer.unref?.();
     });
-    chart.onError((...error) => {
-      entry.sessionError = JSON.stringify(error).slice(0, 150);
-      console.error(`[${symbol}/5m/${requestedSession}] err:`, entry.sessionError);
-    });
-    chart.setMarket(symbol, {
-      timeframe: '5', range: BAR_LIMIT,
-      session: requestedSession === 'default' ? undefined : requestedSession,
-    });
-    if (local && (!defaultSessionSymbols.has(symbol) || (rhythm && BETA.includes(symbol)))) {
-      const referenceOnly = defaultSessionSymbols.has(symbol);
-      const minuteSession = referenceOnly ? 'default' : marketSession;
-      // Both resolutions share the configured stock session; indices retain default.
-      const minuteRequest = minuteSubscriptionOptions(referenceOnly, MINUTE_HISTORY,marketSession);
-      const minuteHistory = minuteRequest.range;
-      const subscribeMinute = () => {
-        if (entries[symbol] !== entry || entry.gaveUp) return;
-        const minuteChart = entry.minuteChart = new client.Session.Chart();
-        entry.minuteRaw = null;
-        entry.rhythmPrice1m = null;
-        if (!referenceOnly) minuteLocal.reset(symbol);
-        const current = () => entries[symbol] === entry && entry.minuteChart === minuteChart && !entry.gaveUp;
-        const minuteWork=createCoalescedUpdater(()=>{
-          if(!current())return;
-          const periods=minuteChart.periods.slice(0,minuteHistory);
-          const rows=[...periods].reverse().map(candle),candidateNow=Date.now()/1000;
-          if(rows.length<2)return;
-          // Persist the newly closed bar even if its rollover arrived before
-          // the local boundary and there is no subsequent trade this minute.
-          if(entry.minuteReceivedAt<rows.at(-1).time)archiveBars(symbol,'1m',minuteSession,rows,minuteChart.infos);
-          rhythm?.observe(symbol,rows,candidateNow,
-            previousRegularRange(entry.daily,rows.at(-1).time),entry.daily||[],entry.minuteReceivedAt);
-          if(referenceOnly)return;
-          entry.vwap1m=calculateVwap1m(rows,{marketSession});
-          const closedMinutes=rows.filter(bar=>bar.time+60<=candidateNow);
-          const candidateKey=JSON.stringify(closedMinutes);
-          if(candidateKey!==entry.candidateStKey){
-            entry.candidateSt1m=candidateProtectionSnapshot(closedMinutes,candidateNow,{marketSession});
-            entry.candidateStKey=candidateKey;
-          }
-          vwapMinuteBatch.observe(symbol,entry.vwap1m);
-          entry.vwapOpening=openingVwapSnapshot(rows,candidateNow,{marketSession});
-          entry.minuteRaw={bar:rows.at(-1),bar_c:rows.at(-2)};
-          minuteLocal.observe(symbol,periods,minuteChart.infos,entry.minuteRaw,[],entry.minuteReceivedAt*1000);
-        },{onError:error=>{
-          entry.minuteRaw=null;entry.vwap1m=null;entry.candidateSt1m=null;entry.candidateStKey=null;
-          entry.vwapOpening=null;rhythm?.reset(symbol);
-          console.error(`[minute/${symbol}] calculation_error: ${error.message}`);
-        }});
-        const retry = () => {
-          if (!current()) return;
-          minuteWork.cancel();
-          clearTimeout(entry.minuteTimer);
-          entry.minuteChart = null;
-          entry.minuteRaw = null;
-          entry.rhythmPrice1m = null;
-          if (!referenceOnly) minuteLocal.reset(symbol);
-          rhythm?.reset(symbol);
-          entry.vwap1m = null;
-          entry.candidateSt1m = null;
-          entry.candidateStKey = null;
-          entry.vwapOpening = null;
-          try { minuteChart.delete(); } catch (_) { /* socket already closed */ }
-          entry.minuteTimer = setTimeout(subscribeMinute, Math.max(15000, retryDelay(++entry.minuteFailures)));
-        };
-        minuteChart.onError(retry);
-        minuteChart.onUpdate(changes => {
-          if (!current() || !isPriceUpdate(changes) || (referenceOnly
-              ? !chartSession(minuteChart.infos, 'default').accepted
-              : minuteChart.infos?.subsession_id !== minuteSession)) return;
-          const rows = minuteChart.periods.slice(0, minuteHistory).reverse().map(candle);
-          archiveBars(symbol,'1m',minuteSession,rows,minuteChart.infos);
-          if (rows.length < 2) return;
-          clearTimeout(entry.minuteTimer);
-          entry.minuteFailures = 0;
-          entry.minuteReceivedAt=Date.now()/1000;
-          if (rhythm) entry.rhythmPrice1m = {bar: rows.at(-1), price_observed_at: entry.minuteReceivedAt};
-          minuteWork.notify(rows.at(-1).time*1000);
-        });
-        entry.minuteTimer = setTimeout(retry, 30000);
-        minuteChart.setMarket(symbol, minuteRequest);
+    chart.onError((...error)=>{entry.sessionError=JSON.stringify(error).slice(0,150);
+      console.error(`[${symbol}/1m/${requestedSession}] err:`,entry.sessionError);
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer=setTimeout(()=>{
+        if(entries[symbol]===entry&&!entry.gaveUp)void rebuildChart(symbol,'一分钟订阅失败');
+      },retryDelay(entry.rebuilds+1));
+      entry.retryTimer.unref?.();});
+    chart.setMarket(symbol,{timeframe:'1',range:MINUTE_HISTORY,
+      session:requestedSession==='default'?undefined:requestedSession,adjustment:'splits'});
+    if(requestedSession==='default'){
+      // One finite historical request obtains provider daily *boundaries*.
+      // There is no live D series; all OHLCV is derived from real minutes.
+      entry.refreshAnchors=()=>{
+      if(entry.anchorLoading||Date.now()-(entry.anchorAttempt??0)<60000)return;
+      entry.anchorLoading=true;entry.anchorAttempt=Date.now();
+      fetchChart(client,symbol,{timeframe:'D',range:20,session:'default'}).then(data=>{
+        if(entries[symbol]!==entry)return;
+        entry.anchors=data.bars.map(b=>({time:b.time}));entry.minuteKey=null;entry.minuteWork.notify();
+      }).catch(error=>console.error(`[${symbol}/session-anchor] ${error.message}`)).finally(()=>{entry.anchorLoading=false;});
       };
-      entry.minuteFailures = 0;
-      entry.minuteTimer = setTimeout(subscribeMinute, Math.ceil(args.symbols.length / BATCH_SIZE) * BATCH_DELAY_MS + 5000 + args.symbols.indexOf(symbol) * 1100);
-    }
-    if (local) {
-      // Daily bars are an input to the attack indicator and have their own
-      // lifecycle. A daily subscription failure does not reset the 5m chart.
-      const subscribeDaily = () => {
-        if (entries[symbol] !== entry || entry.gaveUp) return;
-        const dailyChart = entry.dailyChart = new client.Session.Chart();
-        const retry = () => {
-          if (entry.dailyChart !== dailyChart || entries[symbol] !== entry || entry.gaveUp) return;
-          clearTimeout(entry.dailyTimer);
-          entry.dailyChart = null;
-          try { dailyChart.delete(); } catch (_) { /* socket already closed */ }
-          entry.dailyTimer = setTimeout(subscribeDaily, retryDelay(++entry.dailyFailures));
-        };
-        dailyChart.onError(retry);
-        dailyChart.onUpdate(changes => {
-          if (entries[symbol] !== entry || entry.dailyChart !== dailyChart || !isPriceUpdate(changes)) return;
-          const rows = dailyChart.periods.slice(0, 20).reverse().map(candle);
-          if(chartSession(dailyChart.infos,requestedSession==='default'?'default':'regular').accepted){
-            archiveBars(symbol,'1d',requestedSession==='default'?'default':'regular',rows,dailyChart.infos);
-            if(args['research-spool']){
-              const reference={symbol,daily:rows.map((row,i)=>i===rows.length-1?{time:row.time}:row)};
-              const key=researchDigest(reference);
-              if(researchDailyKeys.get(symbol)!==key&&research.append('reference',reference))researchDailyKeys.set(symbol,key);
-            }
-          }
-          if (rows.length < 2) return;
-          clearTimeout(entry.dailyTimer);
-          entry.dailyFailures = 0;
-          entry.daily = rows;
-          if (rhythm && BETA.includes(symbol) && entry.minuteChart?.periods?.length) {
-            const minutes=entry.minuteChart.periods.slice(0,4000).reverse().map(candle);
-            rhythm.observe(symbol,minutes,Date.now()/1000,previousRegularRange(rows,minutes.at(-1).time),rows);
-          }
-          if (snapshot.bar && chartSession(chart.infos, requestedSession, entry.sessionError).accepted) submitLocal();
-        });
-        entry.dailyTimer = setTimeout(retry, 25000);
-        dailyChart.setMarket(symbol, {
-          timeframe: 'D', range: 20, session: requestedSession === 'default' ? undefined : 'regular',
-        });
-      };
-      entry.dailyFailures = 0;
-      entry.dailyTimer = setTimeout(subscribeDaily, 300 + args.symbols.indexOf(symbol) % BATCH_SIZE * 200);
+      entry.refreshAnchors();
     }
   }
 
@@ -323,7 +355,7 @@ async function main() {
     e.rebuilding = true;
     const n = e.rebuilds + 1;
     try { e.chart.delete(); } catch (_) { /* 旧 session 可能已死，忽略 */ }
-    clearTimeout(e.minuteTimer);
+    clearTimeout(e.minuteTimer);clearTimeout(e.boundaryTimer);clearTimeout(e.retryTimer);e.minuteWork?.cancel();
     try { e.minuteChart?.delete(); } catch (_) { /* socket already closed */ }
     clearTimeout(e.dailyTimer);
     try { e.dailyChart?.delete(); } catch (_) { /* socket already closed */ }
@@ -343,13 +375,16 @@ async function main() {
 
   // 每秒输出一次最新快照
   setInterval(() => {
+    demandQuotes.sweep();
     void research.flush();
+    void minuteRepair.pump().catch(error=>console.error('[minute-repair]',error.message));
     if (rhythm) void rhythm.flush(Date.now() / 1000).catch(error => {
       if (Date.now() - rhythmErrorAt >= 30000) {
         rhythmErrorAt = Date.now();
         console.error('[market-rhythm] 缓存写入失败:', error.message);
       }
     });
+    if (!tickTransport.available()) return;
     const symbols = {};
     const sessions = {};
     const vwapOpening = {};
@@ -359,7 +394,19 @@ async function main() {
       const session = chartSession(entry.chart.infos, entry.requestedSession, entry.sessionError);
       sessions[sym] = { ...session, has_bars: !!raw.bar && session.accepted };
       if (!raw.bar || !session.accepted) continue;
-      const s = localSnapshot(local, sym, raw);
+      const calculated = executionSnapshot(sym);
+      const q=quoteRows.get(sym);
+      const currentQuote=quoteViews.get(sym);
+      const s={...calculated};
+      if(q&&Date.now()/1000-q.price_time<=15&&currentQuote){
+        s.bar=currentQuote.bar;s.price_observed_at=q.price_time;
+        for(const model of PINE_MODELS){
+          const value=currentQuote[model.realtime_key],basis=calculated[model.realtime_key];
+          if(value&&basis&&value.indicator_basis_time===basis.indicator_basis_time&&
+              value.indicator_known_at===basis.indicator_known_at&&value.indicator_revision===basis.indicator_revision)
+            s[model.realtime_key]=value;
+        }
+      }
       if(rhythm&&BETA.includes(sym)){
         const history=local?.confirmedHistory(sym,s,'trend');
         if(history&&entry.rhythmFiveKey!==history.historyKey){
@@ -375,14 +422,17 @@ async function main() {
       const minute = entry.minuteRaw ? minuteLocal.snapshot(sym, entry.minuteRaw) : null;
       // smart_stop（ss/ss_c 独立通道）推送时合并进 ts/ts_c，消费方无感知
       if (s.bar) symbols[sym] = {
-        session,
+        session, data_mode:'closed_minute_v1',minute_confirmed_at:entry.confirmedThrough,
+        price_tick_size:s.price_tick_size,
+        quote:q||null,quote_status:demandQuotes.status(),
         vwap_1m: entry.vwap1m || null,
         candidate_st_1m_c: entry.candidateSt1m || null,
         td_exit_1m_c: rhythm?.confirmedTd(sym, Date.now()/1000) || null,
         rhythm_confirmed_1m: rhythm?.confirmedState(sym, Date.now()/1000) || null,
         market_1m: minute ? { ...minute.base, price_observed_at: minute.observedAt / 1000 } : null,
         rhythm_price_1m: rhythm ? entry.rhythmPrice1m || null : undefined,
-        previous_regular_range: previousRegularRange(entry.daily, s.bar.time),
+        previous_regular_range: previousRegularRange(entry.daily, s.bar.time,
+          {anchors:entry.requestedSession==='default'?entry.anchors:undefined}),
         opening_breakout_history: (s.breakoutBars || []).flatMap((row, index) => {
           const time = row[0];
           const range = s.breakoutRanges?.get(time);
@@ -404,10 +454,10 @@ async function main() {
     }
     const vwapDistribution = vwapMinuteBatch?.snapshot();
     if (Object.keys(symbols).length > 0 || marketSession === '24h' || vwapDistribution?.progress.time) {
-      process.stdout.write(JSON.stringify({
-        type: 'tick', ts: Date.now() / 1000, symbols, sessions,
+      tickTransport.publish({
+        data_mode:'closed_minute_v1',type: 'tick', ts: Date.now() / 1000, symbols, sessions,
         vwap_distribution: vwapDistribution, vwap_opening: vwapOpening,
-      }) + '\n');
+      });
     }
   }, PUSH_INTERVAL_MS);
 
@@ -453,7 +503,7 @@ async function main() {
   }, HEARTBEAT_MS);
 
   const defaultCount = args.symbols.filter(symbol => defaultSessionSymbols.has(symbol)).length;
-  console.error(`daemon K线订阅已发起: ${args.symbols.length} 个标的（5m ${marketSession}: ${args.symbols.length - defaultCount}，默认时段: ${defaultCount}）；0 个 TV 指标订阅；PineTS 本地计算`);
+  console.error(`daemon K线订阅已发起: ${args.symbols.length} 个标的（1m ${marketSession}: ${args.symbols.length - defaultCount}，默认时段: ${defaultCount}）；0 个 TV 指标订阅；PineTS 本地计算`);
 }
 
 main().catch((e) => {

@@ -28,7 +28,7 @@ function buildFrame(series,symbols,now,histories={},options={}){
   return [row.symbol,{time:p?.[0],ready:early.length===15?1:0,day_open:first?.[4],opening_high:high,opening_low:low,width,
    position,range_position:position,direction:Math.sign(position),opening_start:OPEN,range_confirmed_at:OPEN+900,range_bars:early.length,midpoint:(high+low)/2}];
  }));
- return buildRealFrame(series,symbols,now,histories,{...options,openingPositions});
+ return buildRealFrame(series,symbols,now,histories,{marketSession:'regular',...options,openingPositions});
 }
 
 function benchmarkFrame(){
@@ -115,6 +115,33 @@ test('index EMA9 is projected onto the stock cutoff, without borrowing a later f
  assert.equal(f.series['CAPITALCOM:NAS100'].beta_ema9.known_at,f.as_of);
  assert.equal(f.series['CAPITALCOM:NAS100'].points.at(-1)[0],OPEN+840);
  assert.deepEqual(f.ranks.map(r=>r.symbol),['NASDAQ:A']);
+});
+
+test('undeclared live instruments cannot change ranking coverage, cutoff, day or any candidate',()=>{
+ const stock=series(rising,OPEN+900,'NASDAQ:A'),symbols=[stock.symbol];
+ const baseline=buildFrame({[stock.symbol]:stock},symbols,OPEN+900);
+ const oil=series([...rising,bar(OPEN+900,999)],OPEN+960,'BLACKBULL:WTI');
+ const other={...stock,symbol:'NASDAQ:UNDECLARED',day:'2099-01-01',last_closed:OPEN+86400,
+  points:[[OPEN+86400,1,1,1,1,1,1,1,0,'waiting',0]]};
+ const result=buildFrame({[stock.symbol]:stock,[oil.symbol]:oil,[other.symbol]:other},symbols,OPEN+900);
+ assert.deepEqual(result,baseline);
+ assert.equal(result.coverage.aligned,1);assert.equal(result.coverage.total,1);
+ assert.equal(result.as_of,OPEN+900);
+});
+
+test('minute observer can receive WTI without persisting it in the declared ranking pool',async()=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'ranking-universe-'));
+ try{
+  const symbol='NASDAQ:TEST',file=path.join(dir,'frame.json');
+  const feed=createMarketRhythm({symbols:[symbol],cachePath:file,marketSession:'regular',clock:()=>OPEN+960});
+  feed.observe(symbol,[...warm,...rising],OPEN+900);
+  feed.observe('BLACKBULL:WTI',[...warm,...rising,bar(OPEN+900,999)],OPEN+960);
+  await feed.flush(OPEN+965);
+  const result=JSON.parse(await fs.readFile(file,'utf8'));
+  assert.deepEqual(Object.keys(result.series),[symbol]);assert.deepEqual(result.universe,[symbol]);
+  assert.equal(result.coverage.received,1);assert.equal(result.coverage.aligned,1);
+  assert.equal(result.coverage.total,1);assert.equal(result.as_of,OPEN+900);
+ }finally{await fs.rm(dir,{recursive:true,force:true});}
 });
 
 test('default-session index history supplies confirmed EMA9 and archives it with the minute context',async()=>{
@@ -236,6 +263,92 @@ test('TD display counts match the validated Pine source, keep overnight context 
     const count=row.td.counts[i][1];
     assert.equal(pine[prefix.length+i].direction,count>=3?1:count<=-3?-1:0);
   }
+});
+
+test('AT Symbol uses chart-timeframe candles and joins symbol with unsigned colored TD in one cell',async()=>{
+ const {PineTS,Indicator}=require('pinets');
+ const source=await fs.readFile(path.join(__dirname,'../indicators/chart-symbol-watermark.pine'),'utf8');
+ const tdSource=await fs.readFile(path.join(__dirname,'../indicators/td-price-line.pine'),'utf8');
+ const {createCalculator}=require('../service/pinets_runtime');
+ const version=require('../package-lock.json').packages['node_modules/pinets'].version;
+ const reference=createCalculator({key:'td_reference',source:tdSource,model:{interval_seconds:60},plots:{count:'TD_Count_Confirmed'}},{version});
+ const metadata={tickerid:'NASDAQ:TEST',ticker:'TEST',prefix:'NASDAQ',timezone:'America/New_York',minmove:1,pricescale:100,mintick:.01,session:'extended'};
+ const closes=[...Array.from({length:20},(_,i)=>100+i),...Array.from({length:20},(_,i)=>118-i),...Array(5).fill(99)];
+ const minutes=closes.map((c,i)=>({openTime:(OPEN+i*60)*1000,closeTime:(OPEN+(i+1)*60)*1000,open:c,high:c+.1,low:c-.1,close:c,volume:100}));
+ const lastCounts=[];
+ for(const seconds of [60,300]){
+  const candles=seconds===60?minutes:Array.from({length:minutes.length/5},(_,i)=>{
+   const a=minutes.slice(i*5,i*5+5);return {openTime:a[0].openTime,closeTime:a.at(-1).closeTime,
+    open:a[0].open,close:a.at(-1).close,high:Math.max(...a.map(b=>b.high)),low:Math.min(...a.map(b=>b.low)),volume:500};});
+  // The validated TD recurrence uses the same actual chart candles as input.
+  const expected=await reference({symbol:'NASDAQ:TEST',metadata,bars:candles.map(c=>({time:c.openTime/1000,...c}))});
+  const requested=[];
+  const provider={configure(){},async getMarketData(symbol,timeframe){requested.push(timeframe);return timeframe==='1'?minutes:candles;},async getSymbolInfo(){return metadata;}};
+  const ctx=await new PineTS(provider,'NASDAQ:TEST',String(seconds/60),candles.length).run(new Indicator(source));
+  assert.deepEqual(ctx.plots.TD_Count_Confirmed.data.map(p=>p.value),expected.map(p=>p.count));
+  assert(requested.every(tf=>tf===String(seconds/60))); // No hidden 1m request on 5m charts.
+  lastCounts.push(expected.at(-1).count);
+  const table=ctx.plots.__tables__.data.at(-1).value[0];assert.equal(table.position,'middle_center');
+  assert.equal(table.cells[0].length,1);
+  assert.equal(table.cells[0][0].text,'TEST_'+Math.abs(expected.at(-1).count));
+ }
+ assert.deepEqual(lastCounts,[0,-3]); // Changing the chart timeframe changes the actual TD sequence.
+ for(const [sign,color] of [[1,'#22c55e'],[-1,'#f23645']]){
+  const candles=Array.from({length:20},(_,i)=>{const c=100+sign*i;return {openTime:(OPEN+i*60)*1000,closeTime:(OPEN+(i+1)*60)*1000,open:c,high:c+.1,low:c-.1,close:c,volume:100};});
+  const provider={configure(){},async getMarketData(){return candles;},async getSymbolInfo(){return metadata;}};
+  const ctx=await new PineTS(provider,'NASDAQ:TEST','1',20).run(new Indicator(source));
+  const cell=ctx.plots.__tables__.data.at(-1).value[0].cells[0][0];
+  assert.equal(cell.text,'TEST_16');assert(cell.text_color.includes(color));
+  assert.equal(ctx.plots.TD_Count_Confirmed.data.at(-1).value,sign*16); // Numeric export retains direction.
+ }
+});
+
+test('AT Symbol on a five-minute chart holds its TD through minute updates until the five-minute candle closes',async(t)=>{
+ const {PineTS,Indicator}=require('pinets');
+ const source=await fs.readFile(path.join(__dirname,'../indicators/chart-symbol-watermark.pine'),'utf8');
+ const NativeDate=Date;let clock=0;
+ global.Date=class extends NativeDate{constructor(...a){super(...(a.length?a:[clock]));}static now(){return clock;}};
+ t.after(()=>{global.Date=NativeDate;});
+ const start=OPEN*1000,hostStart=start+30*60000;
+ for(const [offset,lastMinute] of [[15000,30],[60000,30],[65000,31],[185000,33]]){
+  clock=hostStart+offset;
+  const minutes=Array.from({length:lastMinute+1},(_,i)=>({openTime:start+i*60000,closeTime:start+(i+1)*60000,
+    open:100+i,high:101+i,low:99+i,close:100+i,volume:100}));
+  let candles=Array.from({length:7},(_,i)=>{
+   const a=minutes.slice(i*5,i*5+5);return {openTime:start+i*300000,closeTime:start+(i+1)*300000,
+    open:a[0].open,close:a.at(-1).close,high:Math.max(...a.map(b=>b.high)),low:Math.min(...a.map(b=>b.low)),volume:a.length*100};});
+  const provider={configure(){},async getMarketData(symbol,timeframe){return timeframe==='1'?minutes:candles;},async getSymbolInfo(){return {tickerid:'NASDAQ:TEST',ticker:'TEST',prefix:'NASDAQ',timezone:'America/New_York',minmove:1,pricescale:100,mintick:.01};}};
+  const pine=new PineTS(provider,'NASDAQ:TEST','5',7),ctx=await pine.run(new Indicator(source));
+  ctx.pine.barstate.setLive();assert(await pine.updateTail(ctx));
+  assert.equal(ctx.plots.TD_Count_Confirmed.data.at(-1).value,2);
+  assert.equal(ctx.plots.__tables__.data.at(-1).value[0].cells[0][0].text,'TEST_2');
+  clock=hostStart+300000;
+  candles=[...candles,{openTime:clock,closeTime:clock+300000,open:135,high:136,low:134,close:135,volume:100}];
+  assert(await pine.updateTail(ctx));
+  assert.equal(ctx.plots.TD_Count_Confirmed.data.at(-1).value,3);
+  assert.equal(ctx.plots.__tables__.data.at(-1).value[0].cells[0][0].text,'TEST_3');
+ }
+});
+
+test('AT Symbol holds confirmed TD text during forming quotes and advances only on a closed candle',async(t)=>{
+ const {PineTS,Indicator}=require('pinets');
+ const source=await fs.readFile(path.join(__dirname,'../indicators/chart-symbol-watermark.pine'),'utf8');
+ const NativeDate=Date,current=OPEN*1000;let clock=current+30000;
+ global.Date=class extends NativeDate{constructor(...a){super(...(a.length?a:[clock]));}static now(){return clock;}};
+ t.after(()=>{global.Date=NativeDate;});
+ let candles=Array.from({length:12},(_,i)=>({openTime:current+(i-11)*60000,closeTime:current+(i-10)*60000,
+   open:100+i,high:101+i,low:99+i,close:100+i,volume:100}));
+ const provider={configure(){},async getMarketData(){return candles;},async getSymbolInfo(){return {tickerid:'NASDAQ:TEST',ticker:'TEST',prefix:'NASDAQ',timezone:'America/New_York',minmove:1,pricescale:100,mintick:.01};}};
+ const pine=new PineTS(provider,'NASDAQ:TEST','1',12),ctx=await pine.run(new Indicator(source));ctx.pine.barstate.setLive();
+ for(const close of [111,90,115,111]){
+  candles=[...candles.slice(0,-1),{...candles.at(-1),close,high:Math.max(112,close),low:Math.min(110,close)}];
+  assert(await pine.updateTail(ctx));
+  assert.equal(ctx.plots.TD_Count_Confirmed.data.at(-1).value,7);
+  assert.equal(ctx.plots.__tables__.data.at(-1).value[0].cells[0][0].text,'TEST_7');
+ }
+ clock=current+90000;
+ candles=[...candles,{openTime:current+60000,closeTime:current+120000,open:112,high:113,low:111,close:112,volume:100}];
+ assert(await pine.updateTail(ctx));assert.equal(ctx.plots.__tables__.data.at(-1).value[0].cells[0][0].text,'TEST_8');
 });
 
 test('TD segments color the arriving edge and retain identical price, bands and normalized coordinates',()=>{
@@ -365,7 +478,7 @@ test('index minute requests omit session and preload enough overnight history fo
   assert.equal(index.timeframe,'1');
   assert.equal('session' in index,false);
   assert(index.range>=3000);
-  assert.deepEqual(minuteSubscriptionOptions(false),{timeframe:'1',range:4000,session:'regular'});
+  assert.deepEqual(minuteSubscriptionOptions(false),{timeframe:'1',range:4000,session:'extended'});
 });
 
 test('premarket historical curves are distinct from stale RTH data',()=>{
@@ -387,21 +500,23 @@ test('native six-pane focus and eight-pane candidate targets retain their separa
   assert.equal(ui.windowMinutes,390);
   assert.equal(ui.tracks.length,4);
   assert.deepEqual(ui.tracks.map(t=>t.symbol),['CAPITALCOM:NAS100','CAPITALCOM:SPX500','S0','S1']);
-  assert.deepEqual(ui.tvSymbols,['S8','S6','S4','S2','S9','S7','S5','S3']);
+  assert.deepEqual(ui.tvSymbols,['S8','S6','S4','NASDAQ:QQQ','S9','S7','S5','S3']);
+  assert.equal(ui.focusSymbols[4],'S2');
+  assert.equal(ui.rankLocation(3),'TV六格下中');
   ui.choose('S5');
   assert.deepEqual(ui.tracks.slice(2).map(t=>t.symbol),['S0','S1']);
-  assert.deepEqual(emitted.at(-1),['select','S5',{view:'mixed'}]);
+  assert.deepEqual(emitted.at(-1),['select','S5',{view:'mixed',sort:'position'}]);
   ui.publishGrid();assert.deepEqual(emitted.at(-1),['grid',{symbols:ui.tvSymbols,focusSymbols:ui.focusSymbols,force:false}]);
   const oldKey=ui.gridKey;
   ui.frame.ranks=rows.map(r=>({...r,rank:r.rank===3?4:r.rank===4?3:r.rank}));
   ui.reconcileDisplay();assert.equal(ui.gridKey,oldKey);
   ui.frame.as_of+=600;ui.reconcileDisplay();
-  assert.notEqual(ui.gridKey,oldKey);assert.equal(ui.tvSymbols[3],'S3');assert.equal(ui.tvSymbols[7],'S2');
+  assert.notEqual(ui.gridKey,oldKey);assert.equal(ui.tvSymbols[3],'NASDAQ:QQQ');assert.equal(ui.focusSymbols[4],'S3');assert.equal(ui.tvSymbols[7],'S2');
   assert.deepEqual(ui.tracks.slice(2).map(t=>t.symbol),['S0','S1']);
   const count=emitted.length;ui.frame.ranks=rows.slice(0,6);ui.frame.as_of+=60;ui.reconcileDisplay();ui.publishGrid();
   assert.equal(emitted.length,count+1); // The six-pane focus layout remains usable while eight ranks are incomplete.
   assert.deepEqual(emitted.at(-1)[1].symbols,[]);
-  assert.deepEqual(emitted.at(-1)[1].focusSymbols,['S0','CAPITALCOM:NAS100','CAPITALCOM:SPX500','S1','NASDAQ:QQQ','NASDAQ:NVDA']);
+  assert.deepEqual(emitted.at(-1)[1].focusSymbols,['S0','CAPITALCOM:NAS100','CAPITALCOM:SPX500','S1','S3','NASDAQ:NVDA']);
   assert.equal(ui.tracks.length,4);
 });
 
@@ -411,7 +526,7 @@ test('ranking actions select independently and open the manual card for any of t
   const ui={frame,$emit:(...event)=>emitted.push(event)};
   MarketRhythm.methods.openRank.call(ui,{symbol:'NASDAQ:NVDA',direction_sign:1,rank:10});
   assert.equal(ui.selected,'NASDAQ:NVDA');
-  assert.deepEqual(emitted,[['select','NASDAQ:NVDA',{view:'mixed'}],['open',{symbol:'NASDAQ:NVDA',frame,view:'mixed'}]]);
+  assert.deepEqual(emitted,[['select','NASDAQ:NVDA',{view:'mixed',sort:'position'}],['open',{symbol:'NASDAQ:NVDA',frame,view:'mixed',sort:'position'}]]);
   MarketRhythm.methods.openRank.call(ui,{symbol:'NASDAQ:MSFT',direction_sign:0});
   assert.equal(emitted.length,2);
   assert(!RhythmTrack.template.includes('rhythm-open-order'));
@@ -560,18 +675,97 @@ test('persisted slots restore without reshuffling and a new session starts a fre
  assert.deepEqual(next.order,changed.ranks.map(r=>r.symbol));assert.deepEqual(next.referenceSlots,['NASDAQ:X','']);
 });
 
-test('twelve holdings fit across reference and candidate cells and shortages never invent candidate symbols',()=>{
+test('QQQ stays reserved and eleven other holdings fit without inventing candidate symbols',()=>{
  const positions=Array.from({length:13},(_,i)=>held('NASDAQ:P'+i));
  const state=rhythmDisplaySlots(null,rankedFrame(rankedSymbols),positions);
  assert.deepEqual(state.referenceSlots,positions.slice(0,2).map(p=>p.symbol));
  assert.deepEqual(state.order,positions.slice(2,12).map(p=>p.symbol));
  const {MarketRhythm}=require('../console/static/market-rhythm');
- assert.equal(MarketRhythm.computed.positionOverflow.call({positions}),1);
+ assert.equal(MarketRhythm.computed.positionOverflow.call({positions}),2);
+ assert.equal(state.chartSlots.focus.filter(Boolean).length,4);
+ assert.equal(state.chartSlots.candidates[3],'NASDAQ:QQQ');
+ assert.equal(state.chartSlots.candidates.filter(s=>s.startsWith('NASDAQ:P')).length,7);
  const empty=rhythmDisplaySlots(null,rankedFrame([]),[held('NASDAQ:X')]);
  assert.deepEqual(empty.order,[]);assert.deepEqual(empty.referenceSlots,['NASDAQ:X','']);
 });
 
-test('reference cells keep their occupants in place, promote overflow on exit and restore QQQ and NVDA when flat',()=>{
+test('actual charts prioritize four non-QQQ holdings, reserve QQQ and contain no repeated stocks across windows',()=>{
+ const {MarketRhythm}=require('../console/static/market-rhythm');
+ const frame=rankedFrame(rankedSymbols),original=JSON.stringify(frame);
+ let state=rhythmDisplaySlots(null,frame);
+ const symbols=['NASDAQ:QQQ','NASDAQ:NVDA',rankedSymbols[7],...Array.from({length:10},(_,i)=>'NASDAQ:P'+i)];
+ for(let n=1;n<=symbols.length;n++){
+  const positions=symbols.slice(0,n).map(held),nonQqq=symbols.slice(0,n).filter(s=>s!=='NASDAQ:QQQ');
+  state=rhythmDisplaySlots(state,frame,positions);
+  const {focus,candidates}=state.chartSlots,shown=[...focus,...candidates].filter(Boolean);
+  assert.equal(candidates[3],'NASDAQ:QQQ');assert(!focus.includes('NASDAQ:QQQ'));
+  assert.equal(new Set(shown).size,shown.length);
+  assert(nonQqq.slice(0,4).every(s=>focus.includes(s)));
+  assert(nonQqq.slice(4,11).every(s=>candidates.includes(s)));
+  assert.equal(JSON.stringify(frame),original);
+  assert.equal(MarketRhythm.computed.positionOverflow.call({positions}),Math.max(0,nonQqq.length-11));
+ }
+});
+
+test('local candidate replacements stay in the departing physical cell even when the new member ranks last',()=>{
+ for(const departed of [rankedSymbols[2],rankedSymbols[5]]){
+  const first=rhythmDisplaySlots(null,rankedFrame(rankedSymbols));
+  const next=rankedFrame([...rankedSymbols.filter(s=>s!==departed),'NASDAQ:NEW'],OPEN+120);
+  const updated=rhythmDisplaySlots(first,next);
+  for(const key of ['focus','candidates'])
+   updated.chartSlots[key].forEach((s,i)=>assert.equal(s,first.chartSlots[key][i]===departed?'NASDAQ:NEW':first.chartSlots[key][i]));
+ }
+});
+
+test('chart slots restore across refresh, ignore partial ranks and migrate old duplicate preferences',()=>{
+ const frame=rankedFrame(rankedSymbols),positions=[held(rankedSymbols[7])];
+ const first=rhythmDisplaySlots(null,frame,positions),stored=JSON.parse(JSON.stringify(first));
+ const reversed=rankedFrame([...rankedSymbols].reverse(),OPEN+120);
+ const restored=rhythmDisplaySlots(stored,reversed,positions);
+ assert.deepEqual(restored.chartSlots,first.chartSlots);
+ const partial={...rankedFrame(['NASDAQ:TEMP'],OPEN+180),coverage:{total:53,aligned:1,missing:['LATE']}};
+ assert.deepEqual(rhythmDisplaySlots(restored,partial,positions).chartSlots,first.chartSlots);
+ const reordered=rhythmDisplaySlots(restored,rankedFrame([...rankedSymbols].reverse(),OPEN+600),positions);
+ assert.deepEqual(reordered.chartSlots.rankOrder,[...rankedSymbols].reverse());
+ const heldCell=first.chartSlots.focus.indexOf(positions[0].symbol);
+ assert.equal(reordered.chartSlots.focus[heldCell],positions[0].symbol);
+ delete stored.chartSlots;
+ const migrated=rhythmDisplaySlots(stored,frame,positions);
+ assert(migrated.chartSlots.focus.includes(positions[0].symbol));
+ assert(!migrated.chartSlots.candidates.includes(positions[0].symbol));
+ assert.equal(migrated.chartSlots.candidates[3],'NASDAQ:QQQ');
+});
+
+test('holdings displacing focus candidates do not lose the highest priority candidates from the eight-grid',()=>{
+ const frame=rankedFrame(rankedSymbols);let state=rhythmDisplaySlots(null,frame);
+ for(let n=1;n<=5;n++)state=rhythmDisplaySlots(state,frame,Array.from({length:n},(_,i)=>held('NASDAQ:P'+i)));
+ assert.deepEqual(state.chartSlots.rankOrder,rankedSymbols);
+ assert(rankedSymbols.slice(0,6).every(s=>state.chartSlots.candidates.includes(s)));
+ const flat=rhythmDisplaySlots(state,frame,[]);
+ assert(flat.chartSlots.focus.includes('NASDAQ:NVDA'));assert.equal(flat.chartSlots.candidates[3],'NASDAQ:QQQ');
+ assert(rankedSymbols.every(s=>[...flat.chartSlots.focus,...flat.chartSlots.candidates].includes(s)));
+});
+
+test('NVDA is fixed through three other holdings and a held NVDA never loses its reference cell',()=>{
+ const frame=rankedFrame(rankedSymbols);let state=null;
+ const symbols=['NASDAQ:A','NASDAQ:B','NASDAQ:C','NASDAQ:D'];
+ for(let n=0;n<=4;n++){
+  state=rhythmDisplaySlots(state,frame,symbols.slice(0,n).map(held));
+  assert.equal(state.chartSlots.candidates[3],'NASDAQ:QQQ');
+  assert.equal(state.chartSlots.focus[3],n<=3?'NASDAQ:NVDA':'NASDAQ:D');
+ }
+ state=rhythmDisplaySlots(state,frame,['NASDAQ:QQQ','NASDAQ:NVDA',...symbols].map(held));
+ const shown=[...state.chartSlots.focus,...state.chartSlots.candidates];
+ assert.equal(state.chartSlots.focus[3],'NASDAQ:NVDA');
+ assert(symbols.slice(0,3).every(s=>state.chartSlots.focus.includes(s)));
+ assert(state.chartSlots.candidates.includes(symbols[3]));
+ assert.equal(shown.filter(s=>s==='NASDAQ:QQQ').length,1);
+ assert.equal(new Set(shown.filter(Boolean)).size,shown.filter(Boolean).length);
+ state=rhythmDisplaySlots(state,frame,symbols.slice(0,2).map(held));
+ assert.equal(state.chartSlots.focus[3],'NASDAQ:NVDA');
+});
+
+test('legacy reference metadata remains compatible while physical charts prioritize focus holdings',()=>{
  const frame=rankedFrame(rankedSymbols),positions=['X','Y','Z'].map(s=>held('NASDAQ:'+s));
  const initial=rhythmDisplaySlots(null,frame,positions);
  const promoted=rhythmDisplaySlots(initial,frame,positions.slice(1));
@@ -582,16 +776,21 @@ test('reference cells keep their occupants in place, promote overflow on exit an
  assert.deepEqual(one.referenceSlots,['','NASDAQ:Y']);assert.deepEqual(one.order,restoredCandidates);
  const {MarketRhythm}=require('../console/static/market-rhythm');
  const ui={rows:rankedSymbols.map((symbol,i)=>({symbol,rank:i+1})),displayState:one};
- assert.deepEqual(MarketRhythm.computed.focusSymbols.call(ui),
-  ['NASDAQ:S0','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:S1','NASDAQ:QQQ','NASDAQ:Y']);
+ const focus=MarketRhythm.computed.focusSymbols.call(ui);
+ assert(focus.includes('NASDAQ:Y'));
+ assert(!MarketRhythm.computed.tvSymbols.call(ui).includes('NASDAQ:Y'));
+ assert.deepEqual(focus.slice(1,3),['CAPITALCOM:NAS100','CAPITALCOM:SPX500']);
  ui.displayState=rhythmDisplaySlots(one,frame,[]);
- assert.deepEqual(MarketRhythm.computed.focusSymbols.call(ui).slice(4),['NASDAQ:QQQ','NASDAQ:NVDA']);
+ assert(MarketRhythm.computed.focusSymbols.call(ui).includes('NASDAQ:NVDA'));
+ assert.equal(MarketRhythm.computed.tvSymbols.call(ui)[3],'NASDAQ:QQQ');
 });
 
-test('a holding in the top ten retains its candidate seat as well as the dedicated position cell',()=>{
+test('a top-ten holding keeps its ranking metadata but appears in only one physical TV chart',()=>{
  const initial=rhythmDisplaySlots(null,rankedFrame(rankedSymbols));
  const updated=rhythmDisplaySlots(initial,rankedFrame(rankedSymbols),[held(rankedSymbols[6])]);
  assert.deepEqual(updated.order,initial.order);assert.deepEqual(updated.referenceSlots,[rankedSymbols[6],'']);
+ assert.equal(updated.chartSlots.focus.filter(s=>s===rankedSymbols[6]).length,1);
+ assert(!updated.chartSlots.candidates.includes(rankedSymbols[6]));
 });
 
 test('old portfolio-first preferences are invalidated and v2 preserves reference cells across refreshes',()=>{
@@ -620,8 +819,9 @@ test('portfolio-first TV maps agree with the displayed slots and wait for the fi
  ui.positionsReady=true;ui.reconcileDisplay();ui.publishGrid();
  assert.deepEqual(ui.rows.slice(0,3).map(r=>r.symbol),['NASDAQ:S7','NASDAQ:S0','NASDAQ:S1']);
  assert(ui.rows[0].isHeld);
- assert.deepEqual(ui.focusSymbols,['NASDAQ:S7','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:S0','NASDAQ:X','NASDAQ:Y']);
- assert.equal(ui.tvSymbols[3],'NASDAQ:S1');
+ assert.deepEqual(ui.focusSymbols,['NASDAQ:X','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:Y','NASDAQ:S7','NASDAQ:NVDA']);
+ assert(!ui.tvSymbols.some(s=>['NASDAQ:X','NASDAQ:Y','NASDAQ:S7'].includes(s)));
+ assert.equal(ui.tvSymbols[3],'NASDAQ:QQQ');
  const key=ui.gridKey;ui.frame=rankedFrame([...rankedSymbols].reverse(),OPEN+300);ui.reconcileDisplay();
  assert.equal(ui.gridKey,key);assert.equal(ui.rows[0].candidateRank,3);
 });
@@ -668,8 +868,8 @@ test('held stocks remain pinned while all ten current candidates keep their real
  ui.reconcileDisplay();assert.equal(ui.rows.length,10);assert.equal(ui.rankingRows.length,11);
  assert.equal(ui.rankingRows[0].symbol,'NASDAQ:HELD');assert.equal(ui.rankingRows[0].rank,17);
  assert.equal(ui.rankingRows[0].gridSeat,null);assert.equal(ui.rankingRows[0].referenceSlot,0);
- assert.equal(ui.gridLocation(ui.rankingRows[0]),'TV六格下中 · 持仓');
- assert.match(ui.scoreDescription(ui.rankingRows[0]),/TV六格下中/);
+ assert.equal(ui.gridLocation(ui.rankingRows[0]),'TV六格左上 · 持仓');
+ assert.match(ui.scoreDescription(ui.rankingRows[0]),/TV六格左上/);
  assert.deepEqual(ui.rows.map(r=>r.symbol),rankedSymbols);
  assert.deepEqual(ui.rankingRows.slice(1).map(r=>r.rank),[1,2,3,4,5,6,7,8,9,10]);
  ui.lots.push({symbol:rankedSymbols[3],state:'ACTIVE',filled_qty:3,side:'long',entry_time:2});
@@ -833,9 +1033,10 @@ test('side filters sync both TV layouts and carry the selected view on manual op
  };
  const longGrid=changeView('long');
  assert.deepEqual(ui.rankingRows.map(r=>r.symbol),['NASDAQ:A','NASDAQ:L']);
- assert.deepEqual(longGrid.focusSymbols,['NASDAQ:A','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:L','NASDAQ:QQQ','NASDAQ:NVDA']);
+ assert.deepEqual(longGrid.focusSymbols,['NASDAQ:A','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:L','CAPITALCOM:NAS100','NASDAQ:NVDA']);
  assert.equal(longGrid.symbols.length,8);
- assert(longGrid.symbols.every(s=>s==='CAPITALCOM:NAS100'||s==='CAPITALCOM:SPX500'));
+ assert.equal(longGrid.symbols[3],'NASDAQ:QQQ');
+ assert(longGrid.symbols.every((s,i)=>i===3||s==='CAPITALCOM:NAS100'||s==='CAPITALCOM:SPX500'));
  const row=ui.rankingRows[1];assert.equal(row.direction_sign,1);assert.equal(row.entryDirection,-1);
  ui.openRank(row);assert.equal(emitted.at(-1)[1].view,'long');assert.equal(emitted.at(-1)[1].symbol,'NASDAQ:L');
  const shortGrid=changeView('short');
@@ -921,4 +1122,21 @@ test('held ranks remind every minute on the last accepted mixed board and stop o
  assert.equal(result.remind,false);
  const alreadyOutside=rhythmHoldingRankChanges(null,board(5,11),lots,at(5));
  assert.equal(alreadyOutside.remind,true);
+});
+
+
+test('opening trial follows the server flag and keeps premarket, close and weekend boundaries',()=>{
+ const {rhythmEntryWindow,MarketRhythm}=require('../console/static/market-rhythm');
+ const time=value=>Date.parse(value)/1000;
+ for(const [day,offset] of [['2026-10-07','-04:00'],['2026-11-19','-05:00']]){
+  assert(!rhythmEntryWindow(time(day+'T09:29:59'+offset),true));
+  assert(rhythmEntryWindow(time(day+'T09:30:00'+offset),true));
+  assert(rhythmEntryWindow(time(day+'T09:44:59'+offset),true));
+  assert(!rhythmEntryWindow(time(day+'T09:44:59'+offset),false));
+  assert(!rhythmEntryWindow(time(day+'T16:00:00'+offset),true));
+ }
+ assert(!rhythmEntryWindow(time('2026-11-21T09:35:00-05:00'),true));
+ const now=time('2026-11-19T09:35:00-05:00');
+ assert(MarketRhythm.computed.entryWindowOpen.call({now,openingEntryEnabled:true}));
+ assert(!MarketRhythm.computed.entryWindowOpen.call({now,openingEntryEnabled:false}));
 });

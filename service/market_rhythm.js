@@ -3,11 +3,12 @@
 // Read-only perception model. Never imports an execution model or broker adapter.
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const {SCORE_CONTRACT,fiveMinuteHistory,fiveMinuteEma5History,scoreTrend,rankingViews}=require('./rhythm_score');
+const {SCORE_CONTRACT,fiveMinuteHistory,fiveMinuteEma5History,scoreTrend,rankingViews,ST_SCORE_CONTRACT,scoreStConsistency,DC_SCORE_CONTRACT,scoreDcBreakout,compareDcScores}=require('./rhythm_score');
 const {STOCK_SESSION,MINUTE_HISTORY,stockSession,hasSessionPrefix}=require('./market_session');
 const BETA = ['CAPITALCOM:NAS100', 'CAPITALCOM:SPX500'];
 const REFERENCES = new Set([...BETA, 'BLACKBULL:WTI', 'NASDAQ:QQQ', 'AMEX:SPY', 'NASDAQ:SMH',
   'AMEX:XLB', 'AMEX:XLP', 'AMEX:XLU', 'AMEX:XLV']);
+const {regularRankingScope}=require('./ranking_session');
 const COLUMNS = ['time', 'ema3', 'vwap', 'sigma', 'open', 'high', 'low', 'close', 'z', 'phase', 'direction'];
 function minuteSubscriptionOptions(referenceOnly, stockHistory=MINUTE_HISTORY,marketSession=STOCK_SESSION) {
   // Overnight, yesterday's full RTH needs its preceding RTH for EMA warm-up.
@@ -60,7 +61,7 @@ function calculateSeries(symbol, bars, now, daily=[],{marketSession=STOCK_SESSIO
     const sigma=positive >= 2 && weight>0 ? Math.sqrt(Math.max(0,m2/weight)) : 0;
     // Premarket observation is a separate segment. Keep the original regular
     // session algorithm at 09:30; EMA/TD/VWAP themselves stay continuously warm.
-    if(!beta&&s.minute>=960)continue;
+    if(!beta&&s.minute>=570&&!regularRankingScope(s))continue;
     const phase=beta?'default':s.minute<570?'premarket':'regular';
     if(key!==day||!beta&&phase!==displayPhase){
       day=key;opened=false;last=null;warmup=warmBefore;
@@ -140,8 +141,10 @@ function referenceEvents(row) {
   }
   return events.sort((a,b)=>a.time-b.time||a.type.localeCompare(b.type)).slice(-48);
 }
-function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SESSION,openingPositions={}}={}) {
-  const all=Object.values(series), stocks=all.filter(s=>!BETA.includes(s.symbol));
+function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SESSION,openingPositions={},stConsistency=null,dcBreakout=null}={}) {
+  // The minute collector also observes non-ranking instruments such as WTI.
+  // Only the declared ranking universe may set the cutoff or count as coverage.
+  const universe=new Set(symbols),all=Object.values(series).filter(s=>universe.has(s.symbol)), stocks=all.filter(s=>!BETA.includes(s.symbol));
   const day=stocks.map(s=>s.day).filter(Boolean).sort().at(-1);
   const current=stocks.filter(s=>s.day===day);
   const asOf=Math.max(0,...(current.length?current:all).map(s=>(s.last_closed||0)+60));
@@ -160,8 +163,20 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
       issue,last_closed:points.at(-1)?.[0]??null});
   }
   const fresh=current.filter(s=>s.last_closed+60===asOf), candidates=[],pending=[];
-  for(const row of fresh){
-    if(REFERENCES.has(row.symbol))continue;
+  // Exclude proven intraday source gaps from every sort, never a merely late
+  // current minute or a PineTS calculation still in flight. Raw coverage stays
+  // full-pool: the remaining cohort is published once at a common closed cutoff.
+  const opening=stockSession(asOf-60,'regular').opening;
+  const excluded=fresh.filter(s=>!REFERENCES.has(s.symbol)&&s.issue==='minute_gap').map(s=>{
+    const times=new Set(s.points.map(p=>p[0]));const missing=[];
+    for(let t=opening;t<asOf;t+=60)if(!times.has(t))missing.push(t);
+    return {symbol:s.symbol,reason:'minute_gap',missing_minutes:missing};
+  }).filter(s=>s.missing_minutes.length).sort((a,b)=>a.symbol.localeCompare(b.symbol));
+  const excludedSymbols=new Set(excluded.map(s=>s.symbol));
+  const cohort={version:1,policy:'exclude_confirmed_minute_gaps_v1',
+    eligible:[...symbols].filter(s=>!REFERENCES.has(s)&&!excludedSymbols.has(s)).sort(),excluded};
+  const scored=fresh.filter(s=>!REFERENCES.has(s.symbol)&&!excludedSymbols.has(s.symbol));
+  for(const row of scored){
     const facts=scoreTrend(row,openingPositions[row.symbol],asOf);
     if(facts?.ready)candidates.push({symbol:row.symbol,...facts});
     else if(facts)pending.push({symbol:row.symbol,reason:facts.reason,...(facts.completed_minutes!=null?{completed_minutes:facts.completed_minutes}:{})});
@@ -170,20 +185,58 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
   const rankings=Object.fromEntries(allRankings.map(([view,rows])=>[view,rows.slice(0,10)]));
   const rankPositions=Object.fromEntries(allRankings.map(([view,rows])=>
     [view,Object.fromEntries(rows.map(({symbol,rank})=>[symbol,rank]))]));
-  return {version:1,generated_at:now,as_of:asOf,day,columns:COLUMNS,beta:BETA,ranks:rankings.mixed,rankings,rank_positions:rankPositions,
-    universe:[...symbols],
+  let sortings;
+  if(stConsistency!==null){
+    const rows=[],waiting=[];
+    for(const row of scored){
+      const facts=scoreStConsistency(row,stConsistency[row.symbol],asOf);
+      if(facts.ready)rows.push({symbol:row.symbol,...facts});
+      else waiting.push({symbol:row.symbol,reason:facts.reason});
+    }
+    const allSt=Object.entries(rankingViews(rows,Infinity));
+    const views=Object.fromEntries(allSt.map(([view,ranked])=>[view,ranked.slice(0,10)]));
+    sortings={st_consistency:{scoring:{...ST_SCORE_CONTRACT,stock_session:marketSession,pending:waiting,eligible:rows.length+waiting.length,ready:rows.length},
+      ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allSt.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
+  }
+  if(dcBreakout!==null){
+    const rows=[],waiting=[];
+    for(const row of scored){
+      const facts=scoreDcBreakout(row,dcBreakout[row.symbol],asOf);
+      if(facts.ready)rows.push({symbol:row.symbol,...facts});else waiting.push({symbol:row.symbol,reason:facts.reason});
+    }
+    const allDc=Object.entries(rankingViews(rows,Infinity,compareDcScores));
+    const views=Object.fromEntries(allDc.map(([view,ranked])=>[view,ranked.slice(0,10)]));
+    sortings={...sortings,dc_breakout:{scoring:{...DC_SCORE_CONTRACT,stock_session:marketSession,pending:waiting,eligible:rows.length+waiting.length,ready:rows.length},
+      ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allDc.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
+  }
+  return {version:1,generated_at:now,as_of:asOf,day,columns:COLUMNS,...(sortings?{sortings}:{}),beta:BETA,ranks:rankings.mixed,rankings,rank_positions:rankPositions,
+    universe:[...symbols],ranking_cohort:cohort,
     ranking_session:{version:1,phase:premarket?'premarket':'regular',
       cohort:premarket?'available':'complete',ready_after:premarket?asOf+10:asOf},
     scoring:{...SCORE_CONTRACT,stock_session:marketSession,pending,eligible:candidates.length+pending.length,ready:candidates.length},
     coverage:{received:current.length,aligned:fresh.length,ready:fresh.filter(s=>!s.issue).length,total:symbols.length,
       missing:symbols.filter(s=>!fresh.some(row=>row.symbol===s)),
       excluded:fresh.filter(s=>s.issue).map(s=>({symbol:s.symbol,reason:s.issue}))},
-    series:Object.fromEntries(current.map(s=>[s.symbol,{...s,metrics:undefined,events:referenceEvents(s)}]))};
+    series:Object.fromEntries(current.map(s=>[s.symbol,{...s,...(stConsistency?.[s.symbol]?.time===s.last_closed?{st_consistency:stConsistency[s.symbol]}:{}),...(dcBreakout?.[s.symbol]?.time===s.last_closed?{dc_breakout:dcBreakout[s.symbol]}:{}),metrics:undefined,events:referenceEvents(s)}]))};
 }
 function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFrame=null,onError=()=>{},clock=()=>Date.now()/1000}) {
-  const series={},signatures=new Map(),openingPositions={},openingKeys=new Map(),fiveMinute={},fiveKeys=new Map(),published=new Map(); let dirty=false,busy=false,changedAt=0;
+  const series={},signatures=new Map(),openingPositions={},openingKeys=new Map(),stConsistency={},stKeys=new Map(),dcBreakout={},dcKeys=new Map(),fiveMinute={},fiveKeys=new Map(),published=new Map(); let dirty=false,busy=false,changedAt=0,repairStatus=null,repairKey='';
   function changed(now){if(!dirty)changedAt=now;dirty=true;}
   return {
+    observeRepairStatus(value,now){
+      const key=JSON.stringify(value);if(key===repairKey)return;
+      repairKey=key;repairStatus=value;changed(now);
+    },
+    observeDcBreakout(symbol,output,now){
+      if(REFERENCES.has(symbol))return;
+      const key=JSON.stringify(output??null);if(dcKeys.get(symbol)===key)return;
+      dcKeys.set(symbol,key);dcBreakout[symbol]=output??null;changed(now);
+    },
+    observeStConsistency(symbol,output,now){
+      if(REFERENCES.has(symbol))return;
+      const key=JSON.stringify(output??null);if(stKeys.get(symbol)===key)return;
+      stKeys.set(symbol,key);stConsistency[symbol]=output??null;changed(now);
+    },
     observeOpeningPosition(symbol,output,now){
       if(REFERENCES.has(symbol))return;
       const key=JSON.stringify(output??null);if(openingKeys.get(symbol)===key)return;
@@ -239,7 +292,8 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
       if (!dirty||busy||!cachePath||now-changedAt<3) return;
       busy=true; dirty=false;
       try {
-        const frame=buildFrame(series,symbols,now,fiveMinute,{marketSession,openingPositions});
+        const frame=buildFrame(series,symbols,now,fiveMinute,{marketSession,openingPositions,stConsistency,dcBreakout});
+        if(repairStatus)frame.minute_repair=repairStatus;
         // Give simultaneous subscriptions ten seconds to coalesce. No per-stock
         // publication, and no frozen batch containing only the first arrival.
         if(frame.ranking_session.phase==='premarket'&&now<frame.ranking_session.ready_after){
@@ -253,7 +307,7 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
         await fs.rename(temporary,cachePath);
       } catch(error) {dirty=true; throw error;} finally {busy=false;}
     },
-    reset(symbol) {delete openingPositions[symbol];openingKeys.delete(symbol);signatures.delete(symbol);fiveKeys.delete(symbol);published.delete(symbol);delete fiveMinute[symbol];delete series[symbol];dirty=true;},
+    reset(symbol) {delete stConsistency[symbol];stKeys.delete(symbol);delete dcBreakout[symbol];dcKeys.delete(symbol);delete openingPositions[symbol];openingKeys.delete(symbol);signatures.delete(symbol);fiveKeys.delete(symbol);published.delete(symbol);delete fiveMinute[symbol];delete series[symbol];dirty=true;},
   };
 }
 module.exports={BETA,COLUMNS,REFERENCES,calculateSeries,buildFrame,createMarketRhythm,session,minuteSubscriptionOptions};

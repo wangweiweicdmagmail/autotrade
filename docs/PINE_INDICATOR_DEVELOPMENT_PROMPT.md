@@ -1,4 +1,8 @@
+> 2026-12-01实盘数据边界：指标只消费确认一分钟及本地聚合五分钟数据，Quote不进入指标计算。新增模型须同时按[当前接口契约](PINE_INDICATOR_CONTRACT.md)及[报价触线契约](MINUTE_SOURCE_AND_QUOTES.md)明确触发方式，不能沿用逐报价重算Pine的旧假设。原五项核心导出保留。
+
 # 新 Pine 策略指标开发提示词
+
+2026-11-25补充：用户明确要求启动时手选方向的模型，可按[EMA9回踩](EMA9_PULLBACK_2ATR.md)导出多空独立计划，通过`directional_fields`选择信号和方向；没有选择时禁止入场。固定初始止损可选`single_entry_fixed_stop`，不自动跟随确认Pine止损。此扩展不改变其他模型或公共开仓风控；标准六项输出继续保留。
 
 > 本文是 [Pine 指标长期规范](PINE_INDICATOR_CONTRACT.md) 的详细执行模板。
 > 在本项目中开发新指标时，由开发者根据根目录 `AGENTS.md` 自动加载，不要求用户再次复制提示词。

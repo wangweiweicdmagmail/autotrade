@@ -23,8 +23,12 @@ def test_reader_waits_then_loads_read_only_common_time_and_selection(tmp_path):
     assert not result["tracks"][0]["aligned"]
     assert path.read_bytes() == before
     path.write_text('{broken')
-    assert reader.read(now=201)["status"] == "error"
-    assert reader.read(now=201)["tracks"] == []
+    cached = reader.read(now=201)
+    assert cached["status"] == "cached"
+    assert cached["ranking_snapshot"] == result["ranking_snapshot"]
+    assert cached["cache_display"]["display_only"]
+    assert "读取失败" in cached["batch_progress"]["message"]
+    assert reader.read(now=201)["tracks"] == result["tracks"]
 
 
 def test_future_cache_and_unknown_versions_are_visible_errors(tmp_path):

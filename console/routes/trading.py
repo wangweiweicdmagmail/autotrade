@@ -4,11 +4,29 @@ from fastapi import Depends
 from typing import List
 from typing import Optional
 from console.schemas import LimitStopOrderRequest, OpeningBreakoutOrderRequest, OpeningBreakoutPrepareRequest, UpdateTrailRequest
-from console.schemas import OpeningVwapPrepareRequest
+from console.schemas import OpeningVwapPrepareRequest, RecordCleanupRequest
 from console.dependencies import get_services, require_trader
 from fastapi import APIRouter, Query
+from fastapi import HTTPException
+from console.schemas import QuoteLeaseRequest
+from hashlib import sha256
 
 router = APIRouter()
+
+
+@router.post('/api/market/quote-lease')
+async def api_quote_lease(req: QuoteLeaseRequest, trader: str = Depends(require_trader),
+                          *, services=Depends(get_services)):
+    collector = services.trading.context.collector
+    symbol = services.trading.context.auto_service.symbol(req.symbol)
+    if getattr(collector, 'market_data_mode', None) != 'closed_minute_v1':
+        return {'enabled': False}
+    try:
+        principal=sha256(str(trader).encode()).hexdigest()[:16]
+        collector.quotes.request(symbol, 'card:'+principal+':'+req.owner, req.ttl)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    return {'enabled': req.ttl > 0, 'symbol': symbol}
 
 
 @router.get("/api/lots")
@@ -35,6 +53,16 @@ async def api_trade_history(
     services=Depends(get_services),
 ) -> List[dict]:
     return await services.trading.api_trade_history(symbol=symbol, before=before, limit=limit)
+
+
+@router.post("/api/lots/cleanup-preview")
+async def api_record_cleanup_preview(trader: str = Depends(require_trader), *, services=Depends(get_services)) -> dict:
+    return await services.trading.api_record_cleanup_preview(trader)
+
+
+@router.post("/api/lots/cleanup")
+async def api_record_cleanup(req: RecordCleanupRequest, trader: str = Depends(require_trader), *, services=Depends(get_services)) -> dict:
+    return await services.trading.api_record_cleanup(req, trader)
 
 
 @router.post("/api/lots/limit-stop")

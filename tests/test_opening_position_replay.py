@@ -4,7 +4,9 @@ from datetime import datetime
 import json
 import pytest
 
-from engine.opening_position_replay import opening_position_inputs, rank_opening_positions, save_report
+from engine.opening_position_replay import opening_position_inputs as _inputs, rank_opening_positions as _rank, save_report
+opening_position_inputs=lambda *a,**kw:_inputs(*a,market_session="regular",**kw)
+rank_opening_positions=lambda *a,**kw:_rank(*a,market_session="regular",**kw)
 from engine.research_archive import envelope
 from engine.research_calendar import ET
 from engine.research_store import ResearchStore

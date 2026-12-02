@@ -67,3 +67,13 @@ test('holding rank warns every minute with one popup until the holding recovers'
  assert.equal(spoken.length,3);
  assert.equal(ui.holdingRankNotice,null);
 });
+
+
+test('one-R manual breakeven reuses the confirmed-stop voice notification once',()=>{
+ const {ui,spoken}=setup();
+ ui.lots=[{lot_id:'manual-one-r',symbol:'NASDAQ:MSFT',state:'ACTIVE',breakeven_reached:true,
+   signal_snapshot:{manual_profit_breakeven:{version:1,trigger_r:1}}}];
+ ui.checkBreakeven();ui.checkBreakeven();
+ assert.equal(spoken.length,1);
+ assert.match(spoken[0].text,/M S F T 已保本/);
+});

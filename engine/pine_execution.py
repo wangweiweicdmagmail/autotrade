@@ -200,7 +200,7 @@ class PineExecutionEngine:
             "auto_breakeven": self.breakeven_enabled,
             "breakeven_r": self.breakeven_r,
             "add_unlock_r": self.add_unlock_r,
-            "direction_source": "startup_pine_snapshot",
+            "direction_source": "user_selected_pine_plan" if self.model.manual_direction else "startup_pine_snapshot",
         }
 
     def start(
@@ -212,6 +212,14 @@ class PineExecutionEngine:
     ) -> List[str]:
         if initial_risk_usd <= 0:
             raise ValueError("首仓风险预算必须大于 0")
+        if self.model.manual_direction:
+            for symbol in symbols:
+                direction = (directions or {}).get(symbol)
+                if type(direction) is not int or direction not in (1, -1):
+                    raise ValueError("请在启动时选择做多或做空")
+                existing = self._instances.get(symbol)
+                if existing and existing.state != DONE and existing.start_direction != direction:
+                    raise ValueError("已有实例的方向已锁定")
         started = []
         for symbol in symbols:
             inst = self._instances.get(symbol)
@@ -472,6 +480,7 @@ class PineExecutionEngine:
             == session_date
             and inst.execution_profile == self.profile.name
             and tuple(inst.risk_ratios) == self.profile.risk_ratios
+            and (not self.model.manual_direction or inst.start_direction in (1, -1))
             and not inst.recovery_block_reason
             and not inst.exit_requested_reason
             and not inst.done_reason
@@ -1013,6 +1022,7 @@ class PineExecutionEngine:
                 reason=f"{self.model.name} 第{inst.entries + 1}次 预算${budget:.2f}",
                 meta={
                     "entry_order_type": "MKT",
+                    **({"entry_event": e9["entry_event"]} if "entry_event" in e9 else {}),
                     **({"submission_deadline": submission_deadline} if submission_deadline else {}),
                     **({"manual_entry": False} if self.model.startup_candidate_field else {}),
                     "risk_reference_price": plan.reference_price,
@@ -1054,7 +1064,9 @@ class PineExecutionEngine:
         inst.pending_lot_id = lot.lot_id
         inst.lot_ids.append(lot.lot_id)
         inst.state = PENDING
-        inst.last_order_budget = budget
+        qty = lot.qty
+        effective_budget = (getattr(lot,'signal_snapshot',{}) or {}).get('risk_allocation',{}).get('allocated_budget_usd',budget)
+        inst.last_order_budget = effective_budget
         inst.last_order_risk = round(qty * risk_dist, 2)
         inst.last_order_qty = qty
         inst.last_order_stop = order_stop
@@ -1122,9 +1134,11 @@ class PineExecutionEngine:
         *,
         observed_at: Optional[float] = None,
     ) -> None:
+        instance = self._instances.get(symbol)
+        direction = instance.start_direction if instance else None
         try:
             await self.on_output(
-                symbol, price, self.model.decode(e9), now_hm, observed_at=observed_at
+                symbol, price, self.model.decode(e9, selected_direction=direction), now_hm, observed_at=observed_at
             )
         finally:
             inst = self._instances.get(symbol)
@@ -1140,12 +1154,15 @@ class PineExecutionEngine:
         *,
         observed_at: Optional[float] = None,
         entry_block_reason: str = "",
+        entry_event: Optional[dict] = None,
     ) -> None:
         if output.strategy_id != self.model.strategy_id:
             raise ValueError("Pine 输出与执行实例的策略归属不一致")
         values = output.execution_values()
         if entry_block_reason:
             values["entry_block_reason"] = entry_block_reason
+        if entry_event is not None:
+            values["entry_event"] = entry_event
         instance = self._instances.get(symbol)
         if instance is not None:
             instance.last_input_at = observed_at or time.time()
@@ -1244,7 +1261,7 @@ class PineExecutionEngine:
         side = (
             inst.side
             if inst and inst.side
-            else ("long" if self.model.decode(e9).direction == 1 else "short")
+            else ("long" if self.model.decode(e9, selected_direction=inst.start_direction if inst else None).direction == 1 else "short")
         )
         first, second = (high, low) if side == "long" else (low, high)
         for price in (first, second):
@@ -1259,10 +1276,10 @@ class PineExecutionEngine:
                 self._broker.on_price(symbol, touch, ts=e9.get("time") or 0)
 
     async def on_bar(self, symbol: str, bar: dict, e9_c: dict) -> None:
-        e9_c = (e9_c if isinstance(e9_c, StrategyOutput) else self.model.decode(e9_c)).execution_values()
         inst = self._instances.get(symbol)
         if inst is None:
             return
+        e9_c = (e9_c if isinstance(e9_c, StrategyOutput) else self.model.decode(e9_c, selected_direction=inst.start_direction)).execution_values()
         await self._refresh(inst)
         if self.profile.breakeven_on_entry_bar_close and e9_c.get("time") == bar.get("time"):
             inst.last_protection_bar = max(inst.last_protection_bar, bar.get("time") or 0)

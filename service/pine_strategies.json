@@ -14,7 +14,10 @@
         "ema_9": "EMA_9",
         "ema_slope_atr": "EMA_Slope_ATR",
         "long_stop": "Long_Stop",
-        "short_stop": "Short_Stop"
+        "short_stop": "Short_Stop",
+        "quote_touch_price": "Quote_Touch_Price",
+        "quote_long_ready": "Quote_Long_Ready",
+        "quote_short_ready": "Quote_Short_Ready"
       },
       "fields": {
         "entry_signal": "touch",
@@ -23,7 +26,60 @@
         "long_stop": "long_stop",
         "short_stop": "short_stop"
       },
-      "execution_profile": "ema9_legacy_pyramid"
+      "execution_profile": "ema9_legacy_pyramid",
+      "quote_trigger": {
+        "version": 1,
+        "kind": "pullback",
+        "reanchor_stops": false
+      }
+    },
+    {
+      "id": "ema9_pullback",
+      "event_driven_entry": true,
+      "name": "EMA9回踩 · 2ATR",
+      "indicator_id": "local:ema9_pullback",
+      "local_only": true,
+      "realtime_key": "e9pb",
+      "confirmed_key": "e9pb_c",
+      "directional_fields": {
+        "1": {
+          "entry_signal": "long_signal",
+          "direction": "long_direction"
+        },
+        "-1": {
+          "entry_signal": "short_signal",
+          "direction": "short_direction"
+        }
+      },
+      "plots": {
+        "entry_signal": "Entry_Signal",
+        "direction": "Direction",
+        "entry_price": "Entry_Price",
+        "long_stop": "Long_Stop",
+        "short_stop": "Short_Stop",
+        "atr": "ATR",
+        "ema_9": "EMA_9",
+        "long_signal": "Long_Entry_Signal",
+        "short_signal": "Short_Entry_Signal",
+        "long_direction": "Long_Direction",
+        "short_direction": "Short_Direction",
+        "quote_touch_price": "Quote_Touch_Price",
+        "quote_long_ready": "Quote_Long_Ready",
+        "quote_short_ready": "Quote_Short_Ready"
+      },
+      "fields": {
+        "entry_signal": "entry_signal",
+        "direction": "direction",
+        "entry_price": "entry_price",
+        "long_stop": "long_stop",
+        "short_stop": "short_stop"
+      },
+      "execution_profile": "single_entry_fixed_stop",
+      "quote_trigger": {
+        "version": 1,
+        "kind": "pullback",
+        "reanchor_stops": true
+      }
     },
     {
       "id": "ema20_pullback",
@@ -37,7 +93,10 @@
         "entry_price": "Entry_Price",
         "long_stop": "Long_Stop",
         "short_stop": "Short_Stop",
-        "atr": "ATR"
+        "atr": "ATR",
+        "quote_touch_price": "Quote_Touch_Price",
+        "quote_long_ready": "Quote_Long_Ready",
+        "quote_short_ready": "Quote_Short_Ready"
       },
       "fields": {
         "entry_signal": "entry_signal",
@@ -46,7 +105,12 @@
         "long_stop": "long_stop",
         "short_stop": "short_stop"
       },
-      "execution_profile": "single_entry"
+      "execution_profile": "single_entry",
+      "quote_trigger": {
+        "version": 1,
+        "kind": "pullback",
+        "reanchor_stops": false
+      }
     },
     {
       "id": "ema7_autotrade_v2",
@@ -60,7 +124,16 @@
         "entry_price": "Entry_Price",
         "long_stop": "Long_Stop",
         "short_stop": "Short_Stop",
-        "atr": "ATR"
+        "atr": "ATR",
+        "quote_touch_price": "Quote_Touch_Price",
+        "quote_long_ready": "Quote_Long_Ready",
+        "quote_short_ready": "Quote_Short_Ready",
+        "quote_next_direction": "Quote_Next_Direction",
+        "quote_next_touch_price": "Quote_Next_Touch_Price",
+        "quote_next_long_stop": "Quote_Next_Long_Stop",
+        "quote_next_short_stop": "Quote_Next_Short_Stop",
+        "quote_next_long_ready": "Quote_Next_Long_Ready",
+        "quote_next_short_ready": "Quote_Next_Short_Ready"
       },
       "fields": {
         "entry_signal": "entry_signal",
@@ -69,7 +142,13 @@
         "long_stop": "long_stop",
         "short_stop": "short_stop"
       },
-      "execution_profile": "single_entry"
+      "execution_profile": "single_entry",
+      "quote_trigger": {
+        "version": 1,
+        "kind": "pullback",
+        "reanchor_stops": false,
+        "require_open_side": true
+      }
     },
     {
       "id": "golden_strategy",
@@ -84,7 +163,16 @@
         "entry_price": "Entry_Price",
         "long_stop": "Long_Stop",
         "short_stop": "Short_Stop",
-        "atr": "ATR"
+        "atr": "ATR",
+        "quote_touch_price": "Quote_Touch_Price",
+        "quote_long_ready": "Quote_Long_Ready",
+        "quote_short_ready": "Quote_Short_Ready",
+        "quote_next_direction": "Quote_Next_Direction",
+        "quote_next_touch_price": "Quote_Next_Touch_Price",
+        "quote_next_long_stop": "Quote_Next_Long_Stop",
+        "quote_next_short_stop": "Quote_Next_Short_Stop",
+        "quote_next_long_ready": "Quote_Next_Long_Ready",
+        "quote_next_short_ready": "Quote_Next_Short_Ready"
       },
       "fields": {
         "entry_signal": "entry_signal",
@@ -93,7 +181,13 @@
         "long_stop": "long_stop",
         "short_stop": "short_stop"
       },
-      "execution_profile": "entry_bar_breakeven"
+      "execution_profile": "entry_bar_breakeven",
+      "quote_trigger": {
+        "version": 1,
+        "kind": "pullback",
+        "reanchor_stops": false,
+        "require_open_side": true
+      }
     },
     {
       "id": "vwap_outer_pullback",
@@ -111,7 +205,10 @@
         "long_stop": "Long_Stop",
         "short_stop": "Short_Stop",
         "atr": "ATR",
-        "candidate_direction": "Candidate_Direction"
+        "candidate_direction": "Candidate_Direction",
+        "quote_touch_price": "Quote_Touch_Price",
+        "quote_long_ready": "Quote_Long_Ready",
+        "quote_short_ready": "Quote_Short_Ready"
       },
       "fields": {
         "entry_signal": "entry_signal",
@@ -120,7 +217,12 @@
         "long_stop": "long_stop",
         "short_stop": "short_stop"
       },
-      "execution_profile": "single_entry"
+      "execution_profile": "single_entry",
+      "quote_trigger": {
+        "version": 1,
+        "kind": "pullback",
+        "reanchor_stops": false
+      }
     }
   ]
 }

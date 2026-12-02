@@ -121,7 +121,7 @@ def test_ibkr_red(app, monkeypatch):
     monkeypatch.setattr(app.accounts, "get_status_cached", no_equity)
     rep = run(app.precheck.run_precheck())
     by = {i["key"]: i for i in rep["items"]}
-    assert by["ibkr"]["status"] == "bad" and "fail-open" in by["ibkr"]["detail"]
+    assert by["ibkr"]["status"] == "bad" and "新开仓暂停" in by["ibkr"]["detail"]
 
 
 def test_risk_budget_and_clock(app, monkeypatch):

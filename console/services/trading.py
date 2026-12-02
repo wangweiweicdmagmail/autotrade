@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import config
 from domain.contracts import finite_number
-from execution.manual_entry import vwap_limit_price
+from execution.manual_entry import vwap_limit_price, PROFIT_BREAKEVEN_KEY
 from execution.candidate_policy import POLICY_KEY, vwap_entry_check
 from console.shared import logger
 from console.schemas import LimitStopOrderRequest, OpeningBreakoutOrderRequest, UpdateTrailRequest
@@ -24,20 +24,27 @@ class TradingService:
     def __init__(self, context):
         self.context = context
 
-    def _rhythm_entry_plan(self, symbol, data, now, stop_mode='atr_2', *, ranking='trend', view='mixed', limit_level=None):
+    def _rhythm_entry_plan(self, symbol, data, now, stop_mode='atr_1', *, ranking='trend', view='mixed', limit_level=None, sort='position', selected_side=None):
         """Manual entry intent, using the same closed-minute perception as the panel."""
         stamp = now.timestamp()
+        atr_multiple = 2.0 if stop_mode == 'atr_2' else config.MANUAL_STOP_ATR_MULT
+        atr_source = 'market_2atr_outside_bar' if stop_mode == 'atr_2' else 'market_1atr_outside_bar'
         if now.weekday() >= 5 or not 570 <= now.hour * 60 + now.minute < 960:
             raise HTTPException(400, "轨道市价单仅使用当日常规盘轨道")
-        if getattr(self.context.order_mgr,'entry_admission',None) is not None:
-            from execution.entry_admission import check_candidate
-            snapshot=self.context.research.entry_candidates(stamp,ranking=ranking,view=view)
+        manual_admission = getattr(self.context.order_mgr, 'manual_entry_admission', None)
+        if manual_admission is not None or getattr(self.context.order_mgr,'entry_admission',None) is not None:
+            from execution.entry_admission import check_candidate, check_manual_entry
+            snapshot=(self.context.research.manual_entries(stamp,**({'sort':sort,'view':view} if sort=='dc_breakout' else {})) if manual_admission is not None else
+                      self.context.research.entry_candidates(stamp,ranking=ranking,view=view))
             candidate=next((r for r in snapshot['rows'] if r['symbol']==symbol),None)
-            side=candidate.get('side') if candidate else None
-            permission=check_candidate(snapshot,symbol,side)
+            user_direction=snapshot.get('entry_policy')=='manual_user_side_v1'
+            side=selected_side if user_direction and selected_side in ('long','short') else candidate.get('side') if candidate else None
+            permission=(check_manual_entry if manual_admission is not None else check_candidate)(snapshot,symbol,side)
             if not permission['ok']:raise HTTPException(400,permission['reason'])
             close=finite_number((data.get('bar') or {}).get('close'))
             sigma=finite_number(candidate.get('sigma'))
+            if user_direction and (limit_level is not None or stop_mode=='vwap_sigma') and not (candidate.get('direction_fact') or {}).get('ready'):
+                raise HTTPException(400,'确认VWAP轨道未就绪，无法计算限价或1σ止损')
             if limit_level is not None:
                 try: close=vwap_limit_price(side,limit_level,candidate.get('vwap'),sigma)
                 except ValueError as error: raise HTTPException(400,str(error))
@@ -45,12 +52,15 @@ class TradingService:
             except ValueError as error:raise HTTPException(400,str(error))
             return side,close,stop,{'sigma':sigma,'vwap':candidate['vwap'],'ema3':candidate['ema3'],
                 'bar_time':candidate['bar_time'],'confirmed_at':candidate['confirmed_at'],
-                'direction':candidate['direction'],'direction_fact':candidate['direction_fact'],
+                'direction':(1 if side=='long' else -1) if user_direction else candidate['direction'],
+                'recommended_direction':candidate.get('recommended_direction',candidate.get('direction')),
+                'direction_fact':candidate['direction_fact'],
+                'selected_side':side,'recommended_side':candidate.get('recommended_side',candidate.get('side')),
                 'entry_order_type':'LMT' if limit_level else 'MKT','limit_level':limit_level,'entry_reference':close,
                 'td_fact':candidate['td_fact'],
                 'ranking_snapshot':snapshot['ranking_snapshot'],'candidate_admission':permission['evidence'],
-                'stop_source':'manual_vwap_sigma' if stop_mode=='vwap_sigma' else 'market_2atr_outside_bar',
-                'stop_bar_time':data['bar']['time'],'stop_atr_interval_seconds':300,'stop_atr_multiple':2,
+                'stop_source':'manual_vwap_sigma' if stop_mode=='vwap_sigma' else atr_source,
+                'stop_bar_time':data['bar']['time'],'stop_atr_interval_seconds':300,'stop_atr_multiple':None if stop_mode=='vwap_sigma' else atr_multiple,
                 'stop_atr_value':finite_number(self._ts_c(data).get('atr'))}
         if limit_level is not None:
             raise HTTPException(400,'VWAP限价需要趋势榜准入服务')
@@ -78,8 +88,8 @@ class TradingService:
             raise HTTPException(400, str(error))
         return side, close, stop, {"sigma": sigma, "vwap": point[2], "ema3": point[1],
             "bar_time": point[0], "confirmed_at": point[0] + 60, "direction": direction,
-            "stop_source": "manual_vwap_sigma" if stop_mode=='vwap_sigma' else "market_2atr_outside_bar", "stop_bar_time": bar_time,
-            "stop_atr_interval_seconds": 300, "stop_atr_multiple": 2,
+            "stop_source": "manual_vwap_sigma" if stop_mode=='vwap_sigma' else atr_source, "stop_bar_time": bar_time,
+            "stop_atr_interval_seconds": 300, "stop_atr_multiple": None if stop_mode=='vwap_sigma' else atr_multiple,
             "stop_atr_value": finite_number(self._ts_c(data).get("atr"))}
 
     def _manual_stop_price(self, data, side, reference, mode, now, sigma=None):
@@ -91,7 +101,11 @@ class TradingService:
             if not (0<stop<reference if side=='long' else 0<reference<stop):
                 raise ValueError('1σ止损取整后无效')
             return stop
-        return self._market_prices(data,side,now=now,reference_px=reference,
+        if mode not in ('atr_1', 'atr_2'):
+            raise ValueError('手动止损模式无效')
+        # Preserve the multiplier on an existing legacy order during repricing.
+        multiple = 2.0 if mode == 'atr_2' else config.MANUAL_STOP_ATR_MULT
+        return self._market_prices(data,side,now=now,reference_px=reference,atr_multiple=multiple,
             allow_missing_atr=now.weekday()<5 and 570<=now.hour*60+now.minute<580)[1]
 
     def _attack_zone(self, data: dict):
@@ -251,8 +265,12 @@ class TradingService:
             raise ValueError("追价限价/止损必须为正")
         return (limit, stop)
 
-    def _market_prices(self, data: dict, side: str, *, now=None, allow_missing_atr=False, reference_px=None):
-        """手动市价入场的止损取 2×ATR，并至少放到当前 5 分钟 K 线外。"""
+    def _market_prices(self, data: dict, side: str, *, now=None, allow_missing_atr=False, reference_px=None, atr_multiple=None):
+        """普通手动入场默认1×ATR，并至少放到当前5分钟K线外；旧单显式保留原倍数。"""
+        manual_reference = data.get('manual_reference') or {}
+        recent_manual = manual_reference.get('ready') is True and manual_reference.get('policy') == 'manual_recent_price_60s_v1'
+        if not recent_manual and data.get('data_mode') == 'closed_minute_v1' and (data.get('bar') or {}).get('candle_extremes_valid') is False:
+            raise ValueError('当前K线极值未就绪，暂不能设置K线外止损')
         bar = data.get("bar") or {}
         now = now or datetime.now(ET)
         bar_time = finite_number(bar.get("time"))
@@ -273,11 +291,12 @@ class TradingService:
         if (long and outside >= extreme) or (not long and outside <= extreme):
             outside = round(outside + (-0.01 if long else 0.01), 2)
         if atr is None or atr <= 0:
-            if not allow_missing_atr:
+            if not allow_missing_atr and not (recent_manual and bar.get('manual_extremes_valid')):
                 raise ValueError("ATR 数据缺失，无法计算市价单止损")
             stop = outside
         else:
-            atr_stop = round(reference + (-2 if long else 2) * atr, 2)
+            multiple = config.MANUAL_STOP_ATR_MULT if atr_multiple is None else atr_multiple
+            atr_stop = round(reference + (-multiple if long else multiple) * atr, 2)
             stop = min(atr_stop, outside) if long else max(atr_stop, outside)
         premium = config.ENTRY_LIMIT_PREMIUM_PCT / 100
         limit = round(close * (1 + premium if long else 1 - premium), 2)
@@ -459,7 +478,7 @@ class TradingService:
                             data, lot["side"]
                         )
                         selected_stop=(lot.get('signal_snapshot') or {}).get('manual_stop_mode')
-                        if selected_stop in ('atr_2','vwap_sigma'):
+                        if selected_stop in ('atr_1','atr_2','vwap_sigma'):
                             new_stop=lot['stop_px'] if lot.get('filled_qty') else self._manual_stop_price(
                                 data,lot['side'],new_limit,selected_stop,datetime.now(ET),
                                 (lot.get('signal_snapshot') or {}).get('stop_sigma_value'))
@@ -521,11 +540,16 @@ class TradingService:
     def _snapshot_for(self, symbol: str) -> dict:
         """下单时抓取该标的的 trend_state 快照（复盘用）。"""
         snap = (self.context.collector.latest() or {}).get(symbol, {})
-        return {
+        result = {
             "ts": snap.get("ts") or {},
             "ts_c": snap.get("ts_c") or snap.get("ts") or {},
             "close": (snap.get("bar") or {}).get("close"),
         }
+        if snap.get('data_mode') == 'closed_minute_v1':
+            result.update(market_input_contract='closed_minute_v1', quote=snap.get('quote'),
+                          price_observed_at=snap.get('price_observed_at'),
+                          minute_confirmed_at=snap.get('minute_confirmed_at'))
+        return result
 
     async def api_lots(
         self, active_only: bool = False, symbol: Optional[str] = None
@@ -586,6 +610,25 @@ class TradingService:
     ) -> dict:
         """手动建仓与保护单；生产入口遵守有效候选及同向限制。
         未注入候选检查的独立环境保留原 ST/震荡方向兼容行为。"""
+        from execution.manual_entry import entry_risk_budget
+        try:
+            requested_risk = entry_risk_budget(req.risk_usd, config.RISK_PER_TRADE_USD)
+        except ValueError as error:
+            raise HTTPException(400, str(error)) from error
+        ensure = getattr(self.context.collector, 'ensure_quote', None)
+        recent_manual = not opening_breakout and req.limit_type in ('market', 'vwap_limit')
+        if recent_manual and hasattr(self.context.collector, 'quotes'):
+            # Keep Quote useful for display/holdings, but never wait for it on
+            # the ordinary manual submission path when a recent minute suffices.
+            try:
+                self.context.collector.quotes.request(req.symbol, 'manual-entry')
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
+        if ensure and not recent_manual:
+            try:
+                await ensure(req.symbol, 'manual-entry')
+            except ValueError as error:
+                raise HTTPException(409, str(error)) from error
         if req.side not in ("long", "short"):
             raise HTTPException(400, f"方向非法: {req.side}")
         if req.qty < 0 or not math.isfinite(req.max_position_pct):
@@ -600,7 +643,10 @@ class TradingService:
             "vwap_limit",
         ):
             raise HTTPException(400, f"不支持的限价类型: {req.limit_type}")
+        if not opening_breakout and req.manual_stop_mode == 'atr_2':
+            raise HTTPException(409, '手动止损已更新为1×ATR，请刷新开仓卡片后重试；已有订单不变')
         manual_direction = req.market_direction_mode == "manual"
+        user_manual_available = recent_manual and getattr(self.context.order_mgr,'manual_entry_admission',None) is not None
         # rhythm_sigma remains an accepted legacy identifier, using the new ATR policy.
         rhythm_entry = req.entry_mode in ("rhythm_atr", "rhythm_sigma")
         if req.candidate_ranking != 'trend':
@@ -615,12 +661,12 @@ class TradingService:
             if shared.get('version') != 1:
                 raise HTTPException(400, '候选保护设置未就绪，请在候选与订单页面重新保存')
             req.candidate_order = type(req.candidate_order)(**{**req.candidate_order.dict(), **shared})
-        if rhythm_entry and (req.limit_type not in ("market","vwap_limit") or opening_breakout or manual_direction or req.force):
+        if rhythm_entry and (req.limit_type not in ("market","vwap_limit") or opening_breakout or manual_direction and not user_manual_available or req.force):
             raise HTTPException(400, "趋势入场仅用于市价或VWAP限价，不能混用其他入场方式")
         if manual_direction:
-            if req.limit_type != "market" or opening_breakout:
+            if (req.limit_type != "market" and not user_manual_available) or opening_breakout:
                 raise HTTPException(400, "手动方向仅用于手动市价单")
-            if not req.range_direction_confirmed:
+            if not req.range_direction_confirmed and not user_manual_available:
                 raise HTTPException(400, "请先确认按震荡行情入场，不要追高追低")
             if req.force:
                 raise HTTPException(400, "手动方向不能同时使用执意开仓")
@@ -630,22 +676,28 @@ class TradingService:
             raise HTTPException(400, "当前仅允许做多（空头已屏蔽）")
         now = datetime.now(ET)
         admission=getattr(self.context.order_mgr,'entry_admission',None)
+        manual_admission = getattr(self.context.order_mgr, 'manual_entry_admission', None)
+        if not opening_breakout and req.limit_type in ('market', 'vwap_limit') and manual_admission is not None:
+            admission = manual_admission
         candidate_evidence=None
         if admission is not None and not opening_breakout:
             try:
-                permission=admission(req.symbol,req.side,now.timestamp(),**({'view':req.candidate_view} if req.candidate_view!='mixed' else {}))
+                permission=admission(req.symbol,req.side,now.timestamp(),**({'sort':'dc_breakout','view':req.candidate_view} if admission is manual_admission and req.candidate_sort=='dc_breakout' else {'view':req.candidate_view} if admission is not manual_admission and req.candidate_view!='mixed' else {}))
             except Exception as error:
                 logger.exception('手动入场候选检查不可用')
                 raise HTTPException(400,'候选入场限制：候选检查不可用') from error
             if not isinstance(permission,dict) or permission.get('ok') is not True:
                 raise HTTPException(400,(permission or {}).get('reason','候选入场限制：候选验证失败') if isinstance(permission,dict) else '候选入场限制：候选验证失败')
             candidate_evidence=permission['evidence']
-            if candidate_evidence.get('entry_policy')=='stock_vwap_side_v1' and req.candidate_order is not None:
+            if candidate_evidence.get('entry_policy') in ('stock_vwap_side_v1','dc_breakout_side_v1','manual_user_side_v1') and req.candidate_order is not None:
                 req.candidate_order.vwap_outside_only=False
-            if req.force or manual_direction or req.range_direction_confirmed:
-                raise HTTPException(400,'开仓方向由收盘价相对VWAP的位置确定，不能使用反向或强制开仓')
+            if req.force or (manual_direction or req.range_direction_confirmed) and candidate_evidence.get('entry_policy')!='manual_user_side_v1':
+                raise HTTPException(400,'开仓方向由当前选股规则确定，不能使用反向或强制开仓')
         opening = now.weekday() < 5 and 570 <= now.hour * 60 + now.minute < 580
         data = (self.context.collector.latest() or {}).get(req.symbol, {})
+        if recent_manual and data.get('data_mode') == 'closed_minute_v1':
+            from execution.entry_price import pricing_view
+            data = pricing_view(data, req.symbol, now.timestamp())
         bar = data.get("bar") or {}
         if opening_breakout:
             if not entry_window(now.timestamp()):
@@ -670,7 +722,7 @@ class TradingService:
         rhythm_evidence = None
         if rhythm_entry:
             recommended, rhythm_price, rhythm_stop, rhythm_evidence = self._rhythm_entry_plan(req.symbol, data, now,req.manual_stop_mode,
-                **({'limit_level':req.vwap_limit_level} if limit_entry else {}),**({'view':req.candidate_view} if req.candidate_view!='mixed' else {}))
+                **({'selected_side':req.side} if (candidate_evidence or {}).get('entry_policy')=='manual_user_side_v1' else {}),**({'limit_level':req.vwap_limit_level} if limit_entry else {}),**({'view':req.candidate_view} if req.candidate_view!='mixed' else {}),**({'sort':'dc_breakout'} if req.candidate_sort=='dc_breakout' else {}))
             # Reuse the exact facts that priced this intent if a new confirmation arrived
             # between the initial admission and the plan read. Do not mix old sigma with new rails.
             candidate_evidence=rhythm_evidence.pop('candidate_admission',candidate_evidence)
@@ -730,13 +782,15 @@ class TradingService:
         if not opening_breakout and (candidate_evidence is not None or req.manual_stop_mode=='vwap_sigma'):
             evidence=candidate_evidence or rhythm_evidence
             if evidence is None:
-                _,_,_,evidence=self._rhythm_entry_plan(req.symbol,data,now,req.manual_stop_mode,**({'view':req.candidate_view} if req.candidate_view!='mixed' else {}))
+                _,_,_,evidence=self._rhythm_entry_plan(req.symbol,data,now,req.manual_stop_mode,**({'view':req.candidate_view} if req.candidate_view!='mixed' else {}),**({'sort':'dc_breakout'} if req.candidate_sort=='dc_breakout' else {}))
+            if evidence.get('entry_policy')=='manual_user_side_v1' and req.manual_stop_mode=='vwap_sigma' and not (evidence.get('direction_fact') or {}).get('ready'):
+                raise HTTPException(400,'确认VWAP轨道未就绪，无法计算1σ止损')
             reference=bar.get('close') if req.limit_type in ('market','chase') else limit_px
             try:
                 stop_px=self._manual_stop_price(data,req.side,reference,req.manual_stop_mode,now,evidence.get('sigma'))
             except ValueError as error:
                 raise HTTPException(400,str(error))
-        risk_budget = config.RISK_PER_TRADE_USD
+        risk_budget = requested_risk
         reference_px = limit_px
         risk_ref_px = 0.0
         reprice_qty = req.limit_type in ("market", "chase")
@@ -760,10 +814,20 @@ class TradingService:
         if qty <= 0:
             raise HTTPException(400, "无法确定有效股数（请显式填写 qty）")
         signal_snapshot = self.context.trading._snapshot_for(symbol=req.symbol)
+        signal_snapshot.update(requested_risk_usd=requested_risk,
+            risk_budget_source='default' if requested_risk == config.RISK_PER_TRADE_USD else 'manual_override')
+        if recent_manual and data.get('manual_reference'):
+            from execution.entry_price import CALIBRATION
+            signal_snapshot['manual_entry_reference'] = data['manual_reference']
+            if market_entry:
+                signal_snapshot[CALIBRATION] = {'version': 1, 'state': 'planned',
+                    'risk_distance': dist, 'planned_reference': reference_px,
+                    'planned_stop': stop_px, 'planned_risk_usd': qty*dist}
         import uuid
         research_decision_id = str(uuid.uuid4())
         signal_snapshot['research_decision_id'] = research_decision_id
         signal_snapshot['candidate_view'] = req.candidate_view
+        signal_snapshot['candidate_sort'] = req.candidate_sort
         market_frame = getattr(self.context.collector, "market_frame_id", None)
         if market_frame is not None:
             signal_snapshot["decision_market_frame"] = market_frame
@@ -772,8 +836,10 @@ class TradingService:
             research_decision_id=research_decision_id,
             qty=qty, limit_px=limit_px, stop_px=stop_px, limit_type=req.limit_type,
             reason=req.reason, force=req.force, decision_market_frame=market_frame,
-            market_direction_mode='candidate' if candidate_evidence else "rhythm" if rhythm_entry else req.market_direction_mode,
-            entry_mode=req.entry_mode, rhythm_entry=rhythm_evidence,candidate_ranking=req.candidate_ranking,candidate_view=req.candidate_view,
+            market_direction_mode='manual' if (candidate_evidence or {}).get('entry_policy')=='manual_user_side_v1' else 'candidate' if candidate_evidence else "rhythm" if rhythm_entry else req.market_direction_mode,
+            recommended_side=(candidate_evidence or {}).get('recommended_side'),
+            direction_selection='user' if (candidate_evidence or {}).get('entry_policy')=='manual_user_side_v1' else None,
+            entry_mode=req.entry_mode, rhythm_entry=rhythm_evidence,candidate_ranking=req.candidate_ranking,candidate_view=req.candidate_view,candidate_sort=req.candidate_sort,
             manual_stop_mode=req.manual_stop_mode if not opening_breakout else None,
             candidate_admission=candidate_evidence,
             candidate_order=req.candidate_order.dict() if req.candidate_order else None,
@@ -781,12 +847,13 @@ class TradingService:
             market_direction_st_1m=market_direction,
         )
         if rhythm_entry:
-            signal_snapshot.update(stop_source="market_2atr_outside_bar", rhythm_entry=rhythm_evidence,
+            signal_snapshot.update(stop_source=rhythm_evidence.get("stop_source", "market_1atr_outside_bar"), rhythm_entry=rhythm_evidence,
                                    market_direction_mode="rhythm", stop_bar_time=bar["time"],
-                                   stop_atr_interval_seconds=300, stop_atr_multiple=2,
+                                   stop_atr_interval_seconds=300, stop_atr_multiple=rhythm_evidence.get("stop_atr_multiple", config.MANUAL_STOP_ATR_MULT),
                                    stop_atr_value=rhythm_evidence["stop_atr_value"])
         elif market_entry:
-            signal_snapshot.update(stop_source="market_2atr_outside_bar", stop_bar_time=bar["time"],
+            signal_snapshot.update(stop_source="market_1atr_outside_bar", stop_bar_time=bar["time"],
+                                   stop_atr_multiple=config.MANUAL_STOP_ATR_MULT, stop_atr_interval_seconds=300,
                                    market_direction_st_1m=market_direction,
                                    market_direction_mode=req.market_direction_mode,
                                    range_direction_confirmed=req.range_direction_confirmed,
@@ -795,6 +862,11 @@ class TradingService:
             signal_snapshot.update(stop_source="opening_bar_extreme", stop_bar_time=bar["time"])
         if not opening_breakout:
             signal_snapshot.update(manual_stop_mode=req.manual_stop_mode)
+            if req.limit_type in ('market', 'vwap_limit'):
+                signal_snapshot[PROFIT_BREAKEVEN_KEY] = {
+                    'version': 1, 'trigger_r': 1, 'risk_basis': 'actual_fill_to_initial_stop',
+                    'price_source': 'fresh_post_entry_quote',
+                }
             if rhythm_entry:
                 signal_snapshot.update(candidate_ranking='trend',entry_order_type='LMT' if limit_entry else 'MKT',
                     vwap_limit_level=req.vwap_limit_level if limit_entry else None)
@@ -802,11 +874,14 @@ class TradingService:
                 signal_snapshot[POLICY_KEY] = req.candidate_order.dict()
             if candidate_evidence:
                 signal_snapshot.update(candidate_admission=candidate_evidence,market_direction_mode='candidate')
-                if req.manual_stop_mode=='atr_2':
-                    signal_snapshot.update(stop_source='market_2atr_outside_bar',stop_atr_multiple=2,
+                if candidate_evidence.get('entry_policy')=='manual_user_side_v1':
+                    signal_snapshot.update(market_direction_mode='manual',manual_market_side=req.side,
+                        recommended_side=candidate_evidence.get('recommended_side'),direction_selection='user')
+                if req.manual_stop_mode=='atr_1':
+                    signal_snapshot.update(stop_source='market_1atr_outside_bar',stop_atr_multiple=config.MANUAL_STOP_ATR_MULT,
                         stop_atr_interval_seconds=300,stop_bar_time=bar['time'])
             if req.manual_stop_mode=='vwap_sigma':
-                signal_snapshot.update(stop_source='manual_vwap_sigma',stop_sigma_multiple=1,
+                signal_snapshot.update(stop_source='manual_vwap_sigma',stop_atr_multiple=None,stop_sigma_multiple=1,
                     stop_sigma_value=(candidate_evidence or rhythm_evidence or evidence)['sigma'])
         if opening_breakout:
             signal_snapshot.update(
@@ -833,7 +908,7 @@ class TradingService:
             reprice_bar_time=reprice_bar_time,
             breakout_px=breakout_px,
             max_position_pct=position_cap,
-            atr_mult=2.0 if rhythm_entry or candidate_evidence is not None else self.context.settings._stop_atr_mult(),
+            atr_mult=config.MANUAL_STOP_ATR_MULT if rhythm_entry or market_entry or candidate_evidence is not None else self.context.settings._stop_atr_mult(),
             trader=trader,
             risk_ref_px=risk_ref_px,
             manual_entry=True,
@@ -922,6 +997,24 @@ class TradingService:
         if not ok:
             raise HTTPException(400, err)
         return {"ok": True}
+
+    async def api_record_cleanup_preview(self, trader):
+        try:
+            return await self.context.order_mgr.preview_record_cleanup()
+        except (ValueError, TimeoutError, ConnectionError) as error:
+            raise HTTPException(400, str(error) or '券商核对暂不可用')
+
+    async def api_record_cleanup(self, req, trader):
+        try:
+            result = await self.context.order_mgr.cleanup_records([item.dict() for item in req.items], trader)
+        except (ValueError, TimeoutError, ConnectionError) as error:
+            raise HTTPException(409, str(error) or '券商核对暂不可用')
+        self.context.events.record_event('manual_record_cleanup', trader=trader, cleaned=result['cleaned'])
+        for row in result['cleaned']:
+            lot = self.context.order_mgr.get(row['lot_id'])
+            if row['target_state'] == 'CLOSED':
+                self.context.order_mgr._emit_closed(lot)
+        return result
 
     async def api_close_position(self, symbol: str, trader: str = None) -> dict:
         """按 symbol 处理本工具 lot；外部持仓仅由外部清理循环处理。"""

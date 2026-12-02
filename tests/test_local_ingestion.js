@@ -8,7 +8,7 @@ const version=require('../package-lock.json').packages['node_modules/pinets'].ve
 
 test('production daemon never accesses indicator registration, including obsolete environment settings',async()=>{
  const charts=[],factories=[],output=[],errors=[];
- class Chart{constructor(){charts.push(this);}onUpdate(){}onError(){}setMarket(symbol,options){this.symbol=symbol;this.options=options;}get Study(){throw Error('cloud Study forbidden');}}
+ class Chart{constructor(){charts.push(this);}onUpdate(fn){this.update=fn;}onError(){}setMarket(symbol,options){this.symbol=symbol;this.options=options;}get Study(){throw Error('cloud Study forbidden');}}
  const client={Session:{Chart},onConnected(){},onDisconnected(){},onError(){}};
  const fakeProcess={argv:['node','daemon','--symbols','NASDAQ:QQQ'],env:{AUTOTRADE_EMA7_SHADOW_LOG:'/ignored'},stdout:{write:s=>output.push(JSON.parse(s))},exit:c=>{fakeProcess.code=c;}};
  const source=fs.readFileSync(path.join(__dirname,'../service/tv_cloud_daemon.js'),'utf8');
@@ -18,14 +18,29 @@ test('production daemon never accesses indicator registration, including obsolet
   require:name=>name==='fs'?{readFileSync:()=>JSON.stringify({sessionid:'test',sessionid_sign:'test'})}:
    name==='@mathieuc/tradingview'?{get getIndicator(){throw Error('indicator metadata forbidden');}}:
    name==='./tv_market_proxy'?{createMarketClient:async()=>client}:
-   name==='./pinets_live'?{BAR_LIMIT:601,candle:x=>x,createLocalIndicators:options=>{factories.push(options);return {reset(){}};}}:originalRequire(name)});
+   name==='./pinets_live'?{BAR_LIMIT:601,candle:x=>x,createLocalIndicators:options=>{factories.push(options);return {reset(){}};}}:
+   name==='./minute_indicators'?{createMinuteIndicators:options=>{factories.push(options);return {reset(){}};}}:originalRequire(name)});
  vm.runInContext(source.replace('main().catch','globalThis.done=main().catch'),context);
  await context.done;
  assert.equal(fakeProcess.code,undefined);
  assert.equal(charts.length,1);
- assert.equal(charts[0].options.range,601);
+ assert.equal(charts[0].options.range,4000);
+ assert.equal(charts[0].options.timeframe,'1');
  assert.equal(factories.length,2);
  assert.match(errors.at(-1),/0 个 TV 指标订阅.*PineTS/);
+ // Real, changed forming-minute packets travel separately from closed inputs.
+ const chart=charts[0],barTime=Math.floor(Date.now()/60000)*60;
+ chart.infos={subsession_id:'extended',timezone:'America/New_York'};
+ chart.periods=[{time:barTime,open:100,high:101,low:99,close:100,volume:1}];
+ chart.update(['$prices']);
+ const prices=()=>output.filter(r=>r.type==='minute_price');
+ assert.equal(prices().length,1);assert.equal(prices()[0].source,'tv_1m_update');
+ assert.equal(prices()[0].symbol,'NASDAQ:QQQ');
+ chart.update(['$prices']);assert.equal(prices().length,1); // No timer/identical-packet renewal.
+ chart.periods[0]={...chart.periods[0],close:100.5};chart.update(['$prices']);
+ assert.equal(prices().length,2);assert.equal(prices().at(-1).close,100.5);
+ chart.periods[0]={...chart.periods[0],time:barTime-60};chart.update(['$prices']);
+ assert.equal(prices().length,2); // Historical refresh cannot become a fresh price.
  fakeProcess.argv.push('--benchmark-study','USER;retired');
  const retired=vm.createContext({...context});
  vm.runInContext(source.replace('main().catch','globalThis.done=main().catch'),retired);
@@ -82,19 +97,19 @@ test('paper worker computes only its selected model and matches shared PineTS re
  }finally{clearTimeout(timer);await pool.close();}
 });
 
-test('historical daily inputs cover the actual intraday date span',async()=>{
+test('historical five-minute data pages only real minute inputs and derives daily references',async()=>{
  const requests=[];
  class Chart{
-  constructor(){this.infos={subsession_id:'regular',timezone:'America/New_York',minmov:1,pricescale:100};}
+  constructor(){this.infos={subsession_id:'extended',timezone:'America/New_York',minmov:1,pricescale:100};}
   onUpdate(fn){this.update=fn;}onError(){}delete(){}
-  setMarket(symbol,options){requests.push(options);const last=1700000000;
-   this.periods=Array.from({length:options.range},(_,i)=>({time:last-i*(options.timeframe==='D'?86400:1800),open:100,max:101,min:99,close:100,volume:1}));
+  setMarket(symbol,options){requests.push(options);const last=Math.floor((options.to||1796072400)/60)*60;
+   this.periods=Array.from({length:options.range},(_,i)=>({time:last-i*60,open:100,max:101,min:99,close:100,volume:1}));
    this.update(['$prices']);}
  }
- const data=await require('../service/history_bars').fetchDataset({Session:{Chart}},'NASDAQ:QQQ',{range:2000,session:'regular',to:1700000000});
- const span=Math.ceil((data.bars.at(-1).time-data.bars[0].time)/86400);
- assert.equal(requests.length,2);assert.ok(requests[1].range>=span+10);
- assert.equal(requests[1].to,1700000000);assert.equal(data.daily.length,requests[1].range);
+ const data=await require('../service/history_bars').fetchDataset({Session:{Chart}},'NASDAQ:QQQ',{range:2000,session:'extended',to:1796072400});
+ assert.ok(requests.length>=2);assert.ok(requests.every(r=>r.timeframe==='1'));
+ assert.equal(data.bars.length,2000);assert.equal(data.metadata.source_timeframe,'1');
+ assert.ok(data.daily.some(d=>d.coverage.complete));
 });
 
 test('default-session indices keep their session and instrument type in historical exports',async()=>{
@@ -102,7 +117,7 @@ test('default-session indices keep their session and instrument type in historic
  class Chart{
   constructor(){this.infos={full_name:'CAPITALCOM:NAS100',type:'cfd',timezone:'America/New_York',minmov:1,pricescale:100};}
   onUpdate(fn){this.update=fn;}onError(){}delete(){}
-  setMarket(symbol,options){requests.push(options);this.periods=Array.from({length:options.range},(_,i)=>({time:1700000000-i*300,open:100,max:101,min:99,close:100,volume:1}));this.update(['$prices']);}
+  setMarket(symbol,options){requests.push(options);this.periods=Array.from({length:options.range},(_,i)=>({time:Math.floor(1700000000/60)*60-i*(options.timeframe==='D'?86400:60),open:100,max:101,min:99,close:100,volume:1}));this.update(['$prices']);}
  }
  const data=await require('../service/history_bars').fetchDataset({Session:{Chart}},'CAPITALCOM:NAS100',{
   range:2,session:'extended','default-session-symbols':'CAPITALCOM:NAS100,CAPITALCOM:SPX500'});

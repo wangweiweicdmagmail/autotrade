@@ -4,15 +4,51 @@ from zoneinfo import ZoneInfo
 import config
 from domain.contracts import finite_number
 from execution.candidate_policy import confirmed_candidate_st
-from execution.confirmed_minute import TD_SOURCE, VWAP_SOURCE, build_snapshot as confirmed_snapshot
+from execution.entry_window import entry_window_state
+from execution.confirmed_minute import TD_SOURCE, VWAP_SOURCE, INDEX_SYMBOLS, build_snapshot as confirmed_snapshot
 
 ET = ZoneInfo('America/New_York')
 PREFIX = '候选入场限制：'
 ENTRY_POLICY = 'stock_vwap_side_v1'
+MANUAL_SCOPE = 'manual_all_symbols_v1'
 
 
-def quote_entry_state(data, now):
+def quote_subscription_state(data, now, symbol=None):
+    """Subscription acknowledgement only; a last-trade age is a different fact."""
     data = data if isinstance(data, dict) else {}
+    if data.get('data_mode') != 'closed_minute_v1':
+        legacy = quote_entry_state(data, now)
+        return {'quote_subscription_ready': legacy['quote_ready'],
+                'quote_subscription_reason': legacy['quote_block_reason']}
+    q = data.get('quote_display') or data.get('quote') or {}
+    q = q if isinstance(q, dict) else {}
+    received = finite_number(q.get('observed_at'))
+    identity = q.get('contract') == 1 and (symbol is None or q.get('symbol') == symbol)
+    payload = any((finite_number(q.get(k)) or 0) > 0 for k in ('last_price','price','bid','ask'))
+    subscriptions = (data.get('quote_status') or {}).get('symbols')
+    subscribed = (symbol or q.get('symbol')) in subscriptions if isinstance(subscriptions, list) else identity
+    delayed = str(q.get('update_mode', '')).startswith('delayed')
+    ready = bool(subscribed and identity and payload and received is not None and 0 < received <= now and not delayed)
+    return {'quote_subscription_ready': ready, 'quote_subscribed': bool(subscribed),
+            'quote_subscription_observed_at': received,
+            'quote_subscription_reason': '' if ready else 'Quote为延迟行情' if delayed else
+                'Quote尚未订阅或已断开' if not subscribed else 'Quote已订阅，等待有效数据回包'}
+
+
+def quote_entry_state(data, now, symbol=None):
+    data = data if isinstance(data, dict) else {}
+    if data.get('data_mode') == 'closed_minute_v1':
+        q = data.get('quote') if isinstance(data.get('quote'), dict) else {}
+        price, observed, received = (finite_number(q.get(k)) for k in ('price','price_time','observed_at'))
+        subscription = quote_subscription_state(data, now, symbol)
+        ready = bool(subscription['quote_subscription_ready'] and q.get('contract') == 1
+            and (symbol is None or q.get('symbol') == symbol) and price is not None and price > 0
+            and observed is not None and received is not None and 0 < observed <= received <= now
+            and now-observed <= 15 and not str(q.get('update_mode', '')).startswith('delayed'))
+        return {**subscription, 'quote_price': price, 'quote_ready': ready,
+                'quote_bar_time':int(observed//300)*300 if observed is not None else None,
+                'quote_observed_at':observed,
+                'quote_block_reason':'' if ready else '等待有效Quote下单价：最新成交缺失、延迟或超过15秒'}
     bar = data.get('bar') if isinstance(data.get('bar'), dict) else {}
     price, stamp, observed = (finite_number(bar.get('close')), finite_number(bar.get('time')),
                               finite_number(data.get('price_observed_at')))
@@ -44,7 +80,7 @@ def candidate_snapshot(frame, now, market=None, *, ranking='trend', view='mixed'
     at = datetime.fromtimestamp(now, ET)
     stamp = finite_number(frame.get('as_of'))
     reason = ''
-    if at.weekday()<5 and 570<=at.hour*60+at.minute<585:
+    if not config.OPENING_15M_ENTRY_ENABLED and at.weekday()<5 and 570<=at.hour*60+at.minute<585:
         reason='开盘前15分钟不开仓，09:45起允许新开仓'
     elif frame.get('status') != 'ready':
         reason = frame.get('message') or '候选榜单未就绪'
@@ -93,7 +129,7 @@ def candidate_snapshot(frame, now, market=None, *, ranking='trend', view='mixed'
         td=(td_snapshot.get('rows') or {}).get(symbol,{})
         direction=fact.get('direction') if fact.get('known') else 0
         side='long' if direction==1 else 'short' if direction==-1 else None
-        quote=quote_entry_state((market or {}).get(symbol),now)
+        quote=quote_entry_state((market or {}).get(symbol),now,symbol)
         allowed=bool(fact.get('ready') is True and direction in (-1,1))
         block=(fact.get('reason') or '等待本标的最新收盘价与VWAP' if not fact.get('ready') else
                '一分钟收盘价等于VWAP，暂不允许开仓')
@@ -118,7 +154,69 @@ def candidate_snapshot(frame, now, market=None, *, ranking='trend', view='mixed'
         'ranking_snapshot':frame.get('ranking_snapshot'),'data_contract_version':4,'entry_policy':ENTRY_POLICY,
         'direction_source':VWAP_SOURCE,'td_source':TD_SOURCE,'evaluated_at':now,
         'ranking_age_seconds':max(0,now-stamp) if stamp is not None else None,'ranking_mode':'trend','ranking_view':view,
-        'td_required':False,'ema9_required':False,'vwap_direction_required':True,'beta_filter_required':False,'rows':rows}
+        'td_required':False,'ema9_required':False,'vwap_direction_required':True,'beta_filter_required':False,
+        'entry_timing':entry_window_state(now),'rows':rows}
+
+
+def manual_snapshot(market, now, *, direction_snapshot=None, td_snapshot=None):
+    """Manual cards use available symbol facts, independently of ranking membership."""
+    at = datetime.fromtimestamp(now, ET)
+    reason = ''
+    if at.weekday() >= 5 or not 570 <= at.hour * 60 + at.minute < 960:
+        reason = '手动入场仅限当日常规盘'
+    elif not config.OPENING_15M_ENTRY_ENABLED and at.hour * 60 + at.minute < 585:
+        reason = '开盘前15分钟不开仓，09:45起允许新开仓'
+    direction_snapshot = confirmed_snapshot(market, now, require_td=False) if direction_snapshot is None else direction_snapshot
+    td_snapshot = confirmed_snapshot(market, now) if td_snapshot is None else td_snapshot
+    if direction_snapshot.get('version') != 1 or direction_snapshot.get('source') != VWAP_SOURCE:
+        reason = reason or '逐标的VWAP确认数据契约无效'
+    rows = []
+    for symbol, data in (market or {}).items():
+        if symbol in INDEX_SYMBOLS:
+            continue  # Reference indices have no ordinary stock-order contract.
+        fact = (direction_snapshot.get('rows') or {}).get(symbol, {})
+        td = (td_snapshot.get('rows') or {}).get(symbol, {})
+        direction = fact.get('direction') if fact.get('known') else 0
+        allowed = fact.get('ready') is True and direction in (-1, 1)
+        from execution.entry_price import state as manual_price_state
+        quote = manual_price_state(data, symbol, now)
+        block = (fact.get('reason') or '等待本标的最新收盘价与VWAP' if not fact.get('ready') else
+                 '一分钟收盘价等于VWAP，暂不允许开仓')
+        rows.append({
+            'symbol': symbol, 'rank': None, 'ranking_mode': 'trend', 'entry_scope': MANUAL_SCOPE,
+            'direction': direction, 'side': 'long' if direction == 1 else 'short' if direction == -1 else None,
+            'entry_policy': ENTRY_POLICY, 'entry_allowed': allowed and quote['quote_ready'],
+            'entry_block_reason': block if not allowed else quote['quote_block_reason'],
+            'direction_fact': fact, 'direction_ready': fact.get('ready') is True, 'direction_source': VWAP_SOURCE,
+            'close': fact.get('close'), 'vwap': fact.get('vwap'), 'sigma': finite_number(fact.get('sigma')),
+            'ema3': fact.get('ema3'), 'td_count': td.get('count') if td.get('known') else None,
+            'td_fact': td, 'bar_time': fact.get('bar_time'), 'confirmed_at': fact.get('confirmed_at'),
+            'candidate_st': confirmed_candidate_st(data or {}, now), 'ranking_evidence': {}, **quote,
+        })
+    return {
+        'ready': not reason, 'reason': reason, 'day': at.date().isoformat(), 'as_of': int(now // 60) * 60,
+        'evaluated_at': now, 'ranking_snapshot': None, 'ranking_mode': 'trend',
+        'entry_scope': MANUAL_SCOPE, 'candidate_membership_required': False,
+        'data_contract_version': 4, 'entry_policy': ENTRY_POLICY, 'direction_source': VWAP_SOURCE,
+        'td_required': False, 'ema9_required': False, 'vwap_direction_required': True,
+        'beta_filter_required': False, 'entry_timing':entry_window_state(now), 'rows': rows,
+    }
+
+
+def check_manual_entry(snapshot, symbol, side):
+    if snapshot.get('entry_policy') == 'manual_user_side_v1':
+        from execution.manual_direction import check
+        return check(snapshot, symbol, side)
+    if snapshot.get('entry_scope') == 'manual_dc_breakout_v1':
+        from execution.dc_entry import check
+        return check(snapshot, symbol, side)
+    if snapshot.get('entry_scope') != MANUAL_SCOPE or snapshot.get('candidate_membership_required') is not False:
+        return {'ok': False, 'reason': '手动入场限制：等待全标的手动准入契约'}
+    result = check_candidate(snapshot, symbol, side)
+    if result.get('reason'):
+        result['reason'] = result['reason'].replace(PREFIX, '手动入场限制：').replace(
+            '不在当前有效前十候选中', '没有可用的确认行情')
+    return result
 
 
 def check_candidate(snapshot,symbol,side):

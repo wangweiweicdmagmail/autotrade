@@ -1252,6 +1252,9 @@ class CopyFollower:
                 risk = RiskGate(RiskConfig(
                     max_order_qty=config.RISK_MAX_ORDER_QTY,
                     max_open_positions=config.RISK_MAX_OPEN_POSITIONS,
+                    per_trade_usd=config.RISK_PER_TRADE_USD,
+                    daily_loss_limit_usd=config.RISK_DAILY_LOSS_LIMIT_USD,
+                    daily_loss_halt_enabled=config.RISK_DAILY_LOSS_HALT_ENABLED,
                     max_total_risk_usd=config.RISK_MAX_TOTAL_RISK_USD,
                     max_direction_risk_usd=config.RISK_MAX_DIRECTION_RISK_USD,
                     max_direction_positions=config.RISK_MAX_DIRECTION_POSITIONS,
@@ -1259,6 +1262,9 @@ class CopyFollower:
                 ), halt_dir=directory)
                 self.order_manager = OrderManager(self.gateway, risk, directory / "lots.json")
                 self.order_manager._load(allow_recovery=True)
+                self.order_manager.block_losing_additions = config.RISK_BLOCK_LOSING_ADDITIONS
+                self.order_manager.prohibit_stop_widening = config.RISK_PROHIBIT_STOP_WIDENING
+                self.gateway.on_stop_update = self.order_manager.stop_guard.observe
         await self.startup()
         periodic = asyncio.create_task(self._periodic_loop())
         ws_task = asyncio.create_task(self._ws_loop())

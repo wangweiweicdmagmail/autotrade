@@ -135,7 +135,7 @@ test('EMA7 v2 signals on an intrabar touch even after the latest price leaves th
   }
 });
 
-test('production worker returns all eight indicators against the same realtime and confirmed bars', async t => {
+test('production worker returns all nine indicators against the same realtime and confirmed bars', async t => {
   const events = new EventEmitter();
   const local = createLocalIndicators({ workers: 1, onResult: (...args) => events.emit('result', ...args) });
   t.after(() => local.close());
@@ -144,7 +144,7 @@ test('production worker returns all eight indicators against the same realtime a
   const result = once(events, 'result', { signal: AbortSignal.timeout(6000) });
   local.observe(symbol, candles, infos, frame, daily, at);
   const [, { outputs }] = await result;
-  assert.deepEqual(Object.keys(outputs).sort(), ['attack', 'e20', 'e7v2', 'e9', 'fvg', 'golden', 'smart', 'trend']);
+  assert.deepEqual(Object.keys(outputs).sort(), ['attack', 'e20', 'e7v2', 'e9', 'e9pb', 'fvg', 'golden', 'smart', 'trend']);
   for (const rows of Object.values(outputs)) {
     assert.equal(rows[0].time, frame.bar.time);
     assert.equal(rows[1].time, frame.bar_c.time);
@@ -211,7 +211,7 @@ test('one-minute worker publishes the exact confirmed opening position alongside
  const result=once(events,'result',{signal:AbortSignal.timeout(6000)});
  local.observe(symbol,rows,{...infos,subsession_id:'regular'},frame,[],time);
  const [,{outputs}]=await result;
- assert.deepEqual(Object.keys(outputs).sort(),['opening_position','vwap_pullback']);
+ assert.deepEqual(Object.keys(outputs).sort(),['dc_breakout','opening_position','st_consistency','vwap_pullback']);
  const position=outputs.opening_position[1];assert.equal(position.time,open+1140);
  assert.equal(position.ready,1);assert.equal(position.position,3);assert.equal(position.range_position,3);
  assert.equal(position.range_bars,15);assert.equal(position.opening_start,open);assert.equal(position.range_confirmed_at,open+900);

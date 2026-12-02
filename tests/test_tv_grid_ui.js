@@ -48,6 +48,19 @@ test('global ticker clicks use the same single-cell route even in rhythm mode wi
  ui.selectRhythmStock('NASDAQ:AMD');assert.equal(ui.slots[0].symbol,'NASDAQ:AMD');
 });
 
+test('ticker clicks reuse confirmed focus charts and the fixed QQQ chart without duplicating them in the eight-grid',async()=>{
+ const {ui}=setup(),switched=[],messages=[];
+ ui.switchLocalTvChart=async symbol=>{switched.push(symbol);return{ok:true,shown:symbol,cell:5};};
+ ui.$message={success:m=>messages.push(m),warning(){}};
+ ui.tvGridLayoutKeys={focus:'NASDAQ:ANT,CAPITALCOM:NAS100,CAPITALCOM:SPX500,NASDAQ:META,NASDAQ:AMD,NASDAQ:NVDA',
+  candidates:'NASDAQ:A,NASDAQ:B,NASDAQ:C,NASDAQ:QQQ,NASDAQ:D,NASDAQ:E,NASDAQ:F,NASDAQ:G'};
+ await ui.tvShow('BATS:META');await ui.tvShow('NASDAQ:QQQ');
+ assert.deepEqual(switched,[]);assert.match(messages[0],/auto_trade2/);assert.match(messages[1],/QQQ.*右上角/);
+ // An unconfirmed/failed focus arrangement cannot claim its target is visible.
+ delete ui.tvGridLayoutKeys.focus;
+ await ui.tvShow('NASDAQ:META');assert.deepEqual(switched,['NASDAQ:META']);
+});
+
  test('both TV windows receive independent targets and one failure does not suppress the other',async()=>{
  const {ui}=setup(),calls=[],focusSymbols=['NASDAQ:S1','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:S2','NASDAQ:QQQ','NASDAQ:NVDA'];
  ui.requestTvBridge=async detail=>{calls.push(detail);return detail.layout==='candidates'?{ok:false,reason:'八格未打开'}:{ok:true,panes:Array.from({length:6},()=>({ok:true}))};};

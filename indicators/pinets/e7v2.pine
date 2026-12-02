@@ -58,3 +58,21 @@ plot(longStop, "多头止损线", color=color.lime, linewidth=2, style=plot.styl
 plot(shortStop, "空头止损线", color=color.red, linewidth=2, style=plot.style_linebr, display=display.pane)
 plotshape(longTouch ? entryPrice : na, "多头曾触线", style=shape.triangleup, location=location.absolute, color=color.lime, size=size.tiny)
 plotshape(shortTouch ? entryPrice : na, "空头曾触线", style=shape.triangledown, location=location.absolute, color=color.red, size=size.tiny)
+
+// Minute-clocked indicator plan; Quote touch is evaluated by the execution adapter.
+plot(entryPrice, "Quote_Touch_Price", display=display.data_window, offset=0)
+plot(validLong and direction == 1 and velocity > 0 and open > entryPrice ? 1 : 0, "Quote_Long_Ready", display=display.data_window, offset=0)
+plot(validShort and direction == -1 and velocity < 0 and open < entryPrice ? 1 : 0, "Quote_Short_Ready", display=display.data_window, offset=0)
+nextVelocity = (ema7 - ema7[3]) / 3.0
+nextAtr = ta.atr(atrLength)
+nextEntry = math.round_to_mintick(ema7 + nextVelocity + math.sign(nextVelocity) * offsetMultiplier * nextAtr)
+nextLongStop = math.max(nz(longStop, 0), math.round_to_mintick(nextEntry - stopMultiplier * nextAtr))
+nextShortStop = math.min(nz(shortStop, 1e20), math.round_to_mintick(nextEntry + stopMultiplier * nextAtr))
+nextLongReady = direction == 1 and nextVelocity > 0 and nextLongStop > 0 and nextLongStop < nextEntry
+nextShortReady = direction == -1 and nextVelocity < 0 and nextEntry > 0 and nextShortStop > nextEntry
+plot(direction, "Quote_Next_Direction", display=display.data_window, offset=0)
+plot(nextEntry, "Quote_Next_Touch_Price", display=display.data_window, offset=0)
+plot(nextLongReady ? nextLongStop : na, "Quote_Next_Long_Stop", display=display.data_window, offset=0)
+plot(nextShortReady ? nextShortStop : na, "Quote_Next_Short_Stop", display=display.data_window, offset=0)
+plot(nextLongReady ? 1 : 0, "Quote_Next_Long_Ready", display=display.data_window, offset=0)
+plot(nextShortReady ? 1 : 0, "Quote_Next_Short_Ready", display=display.data_window, offset=0)

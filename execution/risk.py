@@ -16,7 +16,7 @@
 4. 日亏损熔断：当日累计盈亏 <= -RISK_DAILY_LOSS_LIMIT_USD 后，
    当日不再开新仓（halt 状态落盘 logs/halt-YYYYMMDD，重启不丢）；
 5. 止损价合法性：多仓 stop < entry、空仓 stop > entry，且距离 > 0。
-6. 生产禁止多空并存，同向可多笔/同股加仓；仅未结束及受理未知批次保留方向。
+6. single_direction_only为可选限制；当前生产关闭，多空各笔风险仍累计，不按方向抵消。
 
 参考 nautilus_ibkr_helloworld 的分层风控（时段/熔断/冷却/以损定量），
 v1 先实现硬性限额，冷却/相关组等后续补。
@@ -26,6 +26,8 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -46,7 +48,7 @@ class RiskConfig:
     daily_loss_halt_enabled: bool = False  # 日亏损熔断开关（默认关闭）
     max_direction_risk_usd: float = 0.0  # 兼容离线配置；生产从 config 注入
     max_direction_positions: int = 0  # 独立笔数限制；当前生产为0，不限制同向笔数
-    single_direction_only: bool = False  # 生产从config注入True；离线可显式使用旧配置
+    single_direction_only: bool = False  # 生产从config注入；显式True仍支持原单方向限制
 
 
 class RiskGate:
@@ -55,6 +57,7 @@ class RiskGate:
     def __init__(self, cfg: RiskConfig, halt_dir: Path = HALT_DIR) -> None:
         self.cfg = cfg
         self._halt_dir = halt_dir
+        self._halted_days = set()  # A failed disk write must not reopen this process.
 
     # ------------------------------------------------------------------
     # 以损定量
@@ -78,6 +81,37 @@ class RiskGate:
     # 开仓检查
     # ------------------------------------------------------------------
 
+    def daily_loss_block(self, daily_pnl):
+        if self.is_halted():
+            return "日亏损熔断中，今日不再开新仓"
+        if self.cfg.daily_loss_halt_enabled:
+            if (type(daily_pnl) not in (int, float) or not math.isfinite(daily_pnl)
+                    or abs(daily_pnl) >= 1e100):
+                return "日亏损检查：当日已实现盈亏未就绪，暂停新开仓"
+            if not math.isfinite(self.cfg.daily_loss_limit_usd) or self.cfg.daily_loss_limit_usd <= 0:
+                return "日亏损熔断金额无效，暂停新开仓"
+            if daily_pnl <= -self.cfg.daily_loss_limit_usd:
+                self.halt(f"daily_pnl={daily_pnl:.2f} 触发熔断")
+                return f"日亏损 {daily_pnl:.2f} 达到熔断线，已熔断"
+        return ''
+
+    def risk_capacity(self, daily_pnl, open_risk_usd=0.0):
+        block = self.daily_loss_block(daily_pnl)
+        valid_risk = type(open_risk_usd) in (int,float) and math.isfinite(open_risk_usd) and open_risk_usd >= 0
+        pnl_valid=type(daily_pnl) in (int,float) and math.isfinite(daily_pnl) and abs(daily_pnl)<1e100
+        daily_remaining = (max(0.0, self.cfg.daily_loss_limit_usd+daily_pnl)
+                           if self.cfg.daily_loss_halt_enabled and pnl_valid else None)
+        available = self.cfg.per_trade_usd
+        if valid_risk and self.cfg.max_total_risk_usd > 0:
+            available = min(available, max(0.0,self.cfg.max_total_risk_usd-open_risk_usd))
+        if daily_remaining is not None and valid_risk:
+            available = min(available,max(0.0,daily_remaining-open_risk_usd))
+        if block or not valid_risk:
+            available = 0.0
+        return {'available_entry_risk_usd':available,'daily_remaining_risk_usd':daily_remaining,
+                'daily_realized_pnl':daily_pnl if pnl_valid else None,'daily_risk_ready':not block and valid_risk,
+                'daily_risk_block_reason':block or ('' if valid_risk else '当前风险敞口未知')}
+
     def check_new_order(self, symbol: str, side: str, entry: float,
                         stop: float, qty: int,
                         open_positions: int,
@@ -89,9 +123,9 @@ class RiskGate:
                         open_direction_positions: Optional[int] = None,
                         open_opposite_positions: Optional[int] = None) -> Tuple[bool, str]:
         """
-        返回 (是否放行, 原因)。daily_pnl 为当日累计盈亏（实时+已实现），
-        由调用方从 IBKR 账户摘要取得；None = 取不到（FA 口径未解决时），
-        熔断检查跳过但每次显式告警（不静默失效）。
+        返回 (是否放行, 原因)。daily_pnl 为当前FA组当日已实现净盈亏（USD），
+        不含持仓浮盈亏。启用日亏损检查时，未知／非有限值暂停新开仓，
+        不把未知当0，也不因查询失败创建永久熔断标记。
         risk_usd 为设定风险金额：实际风险（qty×|ref−stop|）超出其 10% 则拦截。
         ref = risk_ref_px（>0 时，预期成交价）或 entry；marketable 单的溢价
         限价只做成交保护，不进风险口径（BA 实锤：0.5% 溢价≈止损距离被误计）。
@@ -102,12 +136,8 @@ class RiskGate:
         single_direction_only开启时，相反方向必须没有未结束批次；
         同方向不因该开关限制笔数，同股加仓仍受风险金额和合计仓位约束。
         """
-        if self.is_halted():
-            return False, "日亏损熔断中，今日不再开新仓"
-        if self.cfg.daily_loss_halt_enabled and daily_pnl is not None:
-            if daily_pnl <= -self.cfg.daily_loss_limit_usd:
-                self.halt(f"daily_pnl={daily_pnl:.2f} 触发熔断")
-                return False, f"日亏损 {daily_pnl:.2f} 达到熔断线，已熔断"
+        if block := self.daily_loss_block(daily_pnl):
+            return False, block
         if self.cfg.max_open_positions > 0 \
                 and open_positions >= self.cfg.max_open_positions:
             return False, (f"持仓数 {open_positions} 达到上限 "
@@ -151,6 +181,10 @@ class RiskGate:
                 return False, (f"总风险敞口 {open_risk_usd:.0f}+{planned:.0f}="
                                f"{open_risk_usd + planned:.0f} 超预算 "
                                f"{self.cfg.max_total_risk_usd:.0f}")
+        if self.cfg.daily_loss_halt_enabled:
+            planned = qty * abs(ref-stop)
+            if open_risk_usd+planned > self.cfg.daily_loss_limit_usd+daily_pnl+1e-8:
+                return False, "当日剩余亏损预算不足，已有风险与本笔计划风险合计超限"
         if self.cfg.max_direction_risk_usd > 0:
             planned = qty * abs(ref - stop)
             if open_direction_risk_usd + planned > self.cfg.max_direction_risk_usd + 1e-8:
@@ -161,20 +195,26 @@ class RiskGate:
         return True, "ok"
 
     # ------------------------------------------------------------------
-    # 熔断状态（落盘防重启绕过，按自然日生效）
+    # 熔断状态（落盘防重启绕过，按美东日期生效）
     # ------------------------------------------------------------------
 
+    def daily_loss_day(self) -> str:
+        return datetime.fromtimestamp(time.time(), ZoneInfo("America/New_York")).strftime('%Y%m%d')
+
     def _halt_file(self) -> Path:
-        return self._halt_dir / f"halt-{time.strftime('%Y%m%d')}"
+        return self._halt_dir / f"halt-{self.daily_loss_day()}"
 
     def is_halted(self) -> bool:
-        return self._halt_file().exists()
+        path = self._halt_file()
+        return path.name in self._halted_days or path.exists()
 
     def halt(self, reason: str) -> None:
+        path = self._halt_file()
+        self._halted_days.add(path.name)
         try:
             self._halt_dir.mkdir(parents=True, exist_ok=True)
-            self._halt_file().write_text(
-                f"{time.strftime('%Y-%m-%d %H:%M:%S')} {reason}\n",
+            path.write_text(
+                f"{datetime.fromtimestamp(time.time(), ZoneInfo('America/New_York')).isoformat()} {reason}\n",
                 encoding="utf-8")
         except OSError:
             logger.exception("熔断标志落盘失败")
@@ -183,7 +223,9 @@ class RiskGate:
     def reset_halt(self) -> bool:
         """人工解除当日熔断（谨慎使用）。"""
         try:
-            self._halt_file().unlink(missing_ok=True)
+            path = self._halt_file()
+            path.unlink(missing_ok=True)
+            self._halted_days.discard(path.name)
             return True
         except OSError:
             return False

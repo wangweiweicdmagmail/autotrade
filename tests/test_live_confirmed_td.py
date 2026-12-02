@@ -107,6 +107,8 @@ def test_a_live_td_turn_is_rechecked_without_waiting_for_a_new_ranking(tmp_path,
     def turn():prices[SYM]['rhythm_confirmed_1m']['vwap']=101
     if stage=='risk_wait':
         async def pnl():turn();return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save
@@ -189,32 +191,28 @@ def test_allowing_early_receipt_does_not_allow_unconfirmed_or_invalid_processing
     assert fact['known'] and not fact['ready'] and fact['reason']=='确认数据处理时间无效',fact
 
 
-@pytest.mark.parametrize('side,count,price,action',[('long',-3,101.5,'close'),('long',-3,102,'half'),
-    ('short',3,98.5,'close'),('short',3,98,'half'),('long',-4,102,'close')])
-def test_intelligent_exit_uses_the_same_new_confirmation_without_waiting_for_pinets_bar_cache(tmp_path,side,count,price,action):
+@pytest.mark.parametrize('count', [-4, -3, 0, 3, 4])
+def test_intelligent_breakeven_ignores_latest_confirmed_td(tmp_path,count):
     from .test_intelligent_exit import case,NOW as EXIT_NOW
     from execution.intelligent_exit import plan_exit
-    mgr,lot,gw,data,options=case(tmp_path,side=side,price=price,count=0)
-    at=int(EXIT_NOW//60)*60
-    data.update(minute_data(at,count,close=price))
-    data['market_1m']['bar_c']['time']-=60  # The old worker output must not delay a newer confirmed TD.
+    mgr,lot,gw,data,options=case(tmp_path,price=103,count=0)
+    data.update(minute_data(int(EXIT_NOW//60)*60,count,close=103))
+    data['market_1m']['bar_c']['time']-=60
     result=plan_exit(lot,data,options,EXIT_NOW)
-    assert result['action']==action
-    fact=observation(data,EXIT_NOW)
-    assert result['td']['evidence']==fact and result['td']['bar_time']==at-60
-    assert result['td']['evidence']['latency_seconds']<60
+    assert result['action']=='stop' and result['target_stop']==98
+    assert 'td' not in result
 
 
 @pytest.mark.parametrize('fault',['missing','forming','quote_stale'])
-def test_new_exit_channel_cannot_borrow_a_valid_legacy_td_when_new_data_is_invalid(tmp_path,fault):
+def test_invalid_td_does_not_disable_independent_fresh_price_risk_reduction(tmp_path,fault):
     from .test_intelligent_exit import case,NOW as EXIT_NOW
     from execution.intelligent_exit import plan_exit
-    mgr,lot,gw,data,options=case(tmp_path,count=-4)
+    mgr,lot,gw,data,options=case(tmp_path,price=103,count=-4)
     data.update(minute_data(int(EXIT_NOW//60)*60,-4))
     if fault=='missing':data['rhythm_confirmed_1m']=None
     elif fault=='forming':data['rhythm_confirmed_1m']['time']+=60
     else:data['rhythm_price_1m']['price_observed_at']=EXIT_NOW-46
-    assert plan_exit(lot,data,options,EXIT_NOW)['action']=='waiting'
+    assert plan_exit(lot,data,options,EXIT_NOW)['action']=='stop'
 
 
 def test_cross_symbol_payload_is_not_accepted_as_the_selected_symbol(tmp_path):

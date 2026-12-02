@@ -89,7 +89,7 @@ class PositionManager:
 
     async def open_position(self, proposal) -> Optional[PositionUnit]:
         """人工批准的提案入口：风控 -> 括号单（入场+TRAIL 子单）-> 状态机。"""
-        daily_pnl = await self._gw.daily_pnl()
+        daily_pnl = await self._gw.realized_pnl()
         ok, reason = self._risk.check_new_order(
             proposal.symbol, proposal.side, proposal.entry, proposal.stop,
             proposal.qty, open_positions=len(self.units),

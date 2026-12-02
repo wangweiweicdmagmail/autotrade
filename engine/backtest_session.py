@@ -26,6 +26,9 @@ class BacktestSession:
                  strategy_name: str, params: dict, *, registry=None,
                  start_time: Optional[str] = None) -> None:
         self.model = (registry or PineModelRegistry.load()).get(strategy_name)
+        self.selected_direction = params.get("direction") if self.model.manual_direction else None
+        if self.model.manual_direction and (type(self.selected_direction) is not int or self.selected_direction not in (1, -1)):
+            raise ValueError("请为回测选择做多或做空")
         self.symbol = symbol
         self.day = day
         self.strategy_name = strategy_name
@@ -58,6 +61,8 @@ class BacktestSession:
             "pyramid_breakeven_r": breakeven_r,
             "pyramid_add_unlock_r": add_unlock_r,
         }
+        if self.model.manual_direction:
+            self.params["direction"] = self.selected_direction
         self._day_rows = []
         prior_rows = []
         for row in sorted(rows, key=lambda item: item["time"]):
@@ -82,7 +87,9 @@ class BacktestSession:
         self.broker = SimBroker()
         self._events: List[dict] = []
         self._bar_time_now = 0.0
-        if start_stamp is not None:
+        if self.model.manual_direction:
+            start_direction = self.selected_direction
+        elif start_stamp is not None:
             # At manual startup only a completed bar is available, never a future
             # final value from the first bar that will later be replayed.
             start_direction = self.model.from_market(prior_rows[-1]).direction if prior_rows else 0
@@ -137,12 +144,12 @@ class BacktestSession:
         hm = dt.hour * 60 + dt.minute
         await self.engine.on_price_extremes(
             self.symbol, bar["low"], bar["high"], row.get(self.model.realtime_key) or {}, hm)
-        historical_output = self.model.from_market(row).for_bar(closed_bar.open_time, confirmed=True)
+        historical_output = self.model.from_market(row, selected_direction=self.selected_direction).for_bar(closed_bar.open_time, confirmed=True)
         await self.engine.on_confirmed_bar(closed_bar, historical_output)
         inst = self.engine.get_instance(self.symbol)
         self._replay_states.append({
             "time": row["time"], "hm": _hm(row["time"]), "close": row["close"],
-            **{key: value for key, value in self.model.from_market(row).execution_values().items() if key != "time"},
+            **{key: value for key, value in self.model.from_market(row, selected_direction=self.selected_direction).execution_values().items() if key != "time"},
             "execution_stop": inst.stop_px if inst and inst.total_qty else None,
         })
         self._prev_row = row
@@ -261,7 +268,7 @@ class BacktestSession:
         cur = None
         if self._prev_row is not None:
             row = self._prev_row
-            e9 = self.model.from_market(row).execution_values()
+            e9 = self.model.from_market(row, selected_direction=self.selected_direction).execution_values()
             cur = {
                 "time": row["time"], "hm": _hm(row["time"]),
                 "open": row["open"], "high": row["high"],
@@ -307,7 +314,7 @@ class BacktestSession:
             raw = row.get(self.model.realtime_key) or {}
             if not set(self.model.fields.values()) <= raw.keys():
                 missing += 1
-            output = self.model.from_market(row)
+            output = self.model.from_market(row, selected_direction=self.selected_direction)
             if output.entry_signal:
                 signals.append({
                     "time": row["time"], "hm": _hm(row["time"]),

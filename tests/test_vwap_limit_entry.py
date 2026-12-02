@@ -40,17 +40,17 @@ def configure(c,monkeypatch,side):
 
 @pytest.mark.parametrize('side,level,reference',[
     ('long','vwap',99),('long','upper',101),('short','vwap',101),('short','lower',99)])
-@pytest.mark.parametrize('stop_mode',['atr_2','vwap_sigma'])
+@pytest.mark.parametrize('stop_mode',['atr_1','vwap_sigma'])
 def test_http_recomputes_limit_stop_and_size_ignoring_browser_prices(manual_market,monkeypatch,side,level,reference,stop_mode):
     c=manual_market;configure(c,monkeypatch,side)
     request=LimitStopOrderRequest(symbol=SYM,side=side,limit_type='vwap_limit',entry_mode='rhythm_atr',
         vwap_limit_level=level,manual_stop_mode=stop_mode,limit_px=999,stop_px=1,candidate_order=CandidateOrderOptions())
     assert run(c.app.trading.api_place_limit_stop(request))['ok']
     sent=c.place.await_args.kwargs
-    expected_stop=(94.99 if side=='long' else 105.01) if stop_mode=='atr_2' else reference+(-2 if side=='long' else 2)
+    expected_stop=(94.99 if side=='long' else 105.01) if stop_mode=='atr_1' else reference+(-2 if side=='long' else 2)
     assert sent['entry_order_type']=='LMT' and sent['limit_type']=='vwap_limit'
     assert sent['limit_px']==reference and sent['stop_px']==expected_stop
-    assert sent['qty']==int(1000/abs(reference-expected_stop))
+    assert sent['qty']==int(500/abs(reference-expected_stop))
     assert sent['risk_ref_px']==0  # LMT sizing uses its fixed price, not the market price.
     intent=sent['signal_snapshot']['rhythm_entry']
     assert intent['limit_level']==level and intent['entry_reference']==reference
@@ -97,6 +97,8 @@ def test_limit_submission_rechecks_direction_without_resubmitting_or_leaving_an_
     def turn():prices[SYM]['rhythm_confirmed_1m']['vwap']=101
     if stage=='risk_wait':
         async def pnl():turn();return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl=pnl
     else:
         save=mgr._save
@@ -138,7 +140,7 @@ def test_new_confirmation_between_initial_check_and_pricing_cannot_mix_band_or_s
         vwap_limit_level='vwap',manual_stop_mode='vwap_sigma',limit_px=100,stop_px=98)
     assert run(c.app.trading.api_place_limit_stop(request))['ok']
     sent=c.place.await_args.kwargs
-    assert sent['limit_px']==98 and sent['stop_px']==95 and sent['qty']==333
+    assert sent['limit_px']==98 and sent['stop_px']==95 and sent['qty']==166
     frozen=sent['signal_snapshot']['rhythm_entry'];admitted=sent['signal_snapshot']['candidate_admission']
     assert frozen['sigma']==admitted['sigma']==3
     assert frozen['direction_fact']['id']==admitted['direction_fact']['id']

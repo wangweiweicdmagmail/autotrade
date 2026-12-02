@@ -7,6 +7,7 @@ from domain.contracts import finite_number
 TD_SOURCE = 'confirmed_minute_v1'
 VWAP_SOURCE = 'confirmed_vwap_direction_v1'
 INDEX_SYMBOLS = ('CAPITALCOM:NAS100', 'CAPITALCOM:SPX500')
+CLOSED_MINUTE_MAX_AGE = 90
 
 
 def observation(data, now, *, default_session=False, require_td=True):
@@ -17,12 +18,13 @@ def observation(data, now, *, default_session=False, require_td=True):
     known = bool(type(raw.get('version')) is int and raw['version'] == 1
         and (not require_td or type(raw.get('comparison_bars')) is int and raw['comparison_bars'] == 4)
         and type(raw.get('interval_seconds')) is int and raw['interval_seconds'] == 60
-        and raw.get('session') in (('default',) if default_session else ('regular', 'extended', '24h') if require_td else ('regular',))
+        and raw.get('session') in (('default',) if default_session else ('regular', 'extended', '24h') if require_td else ('regular', 'extended'))
         and stamp is not None and stamp > 0 and stamp % 60 == 0 and stamp+60 <= now
         and finite_number(raw.get('close')) is not None and finite_number(raw.get('close'))>0
         and (type(count) is int and abs(count) <= 2**53-1 if require_td else
              finite_number(raw.get('vwap')) is not None and finite_number(raw.get('vwap'))>0))
-    quote = data.get('rhythm_price_1m') or {}
+    closed_input = data.get('data_mode') == 'closed_minute_v1'
+    quote = data.get('market_1m' if closed_input else 'rhythm_price_1m') or {}
     quote = quote if isinstance(quote, dict) else {}
     bar = quote.get('bar') or {}
     bar = bar if isinstance(bar, dict) else {}
@@ -42,10 +44,15 @@ def observation(data, now, *, default_session=False, require_td=True):
         and stamp<=stages[0]<=stages[1] and confirmed<=stages[1]<=stages[2]<=now)
     issue=raw.get('issue')
     td_issue=issue if not require_td else issue if issue not in (None,'missing_session_anchor','missing_open','ema_warmup') else None
-    ready = bool(known and quote_ready and stages_ready and confirmed == qtime and not td_issue)
+    watermark = finite_number(data.get('minute_confirmed_at'))
+    minute_ready = bool(known and watermark == confirmed and 0 <= now-confirmed <= CLOSED_MINUTE_MAX_AGE)
+    ready = bool(known and stages_ready and not td_issue and
+                 (minute_ready if closed_input else quote_ready and confirmed == qtime))
     reason = ('' if ready else '缺少有效的一分钟收盘确认值' if not known else
               '一分钟确认数据存在缺口：'+str(td_issue) if td_issue else
               '确认数据处理时间无效' if not stages_ready else
+              '一分钟收盘确认与输入水位未对齐' if closed_input and watermark != confirmed else
+              '一分钟收盘确认数据已过期' if closed_input else
               '一分钟行情已中断或报价陈旧' if not quote_ready else '等待本标的最新一分钟收盘计算完成')
     keys=('version','symbol','time','session','close','vwap','sigma','issue')
     if require_td:keys=(*keys,'td_count','ema3')
@@ -56,6 +63,9 @@ def observation(data, now, *, default_session=False, require_td=True):
             'direction':(1 if facts['close']>facts['vwap'] else -1 if facts['close']<facts['vwap'] else 0) if known and not require_td else None,
             'session':raw.get('session'),'quote_bar_time':qtime,'observed_at':observed,
             'evaluated_at':now,**facts,
+            **({'input_contract':'closed_minute_v1','minute_confirmed_at':watermark,
+                'confirmation_expires_at':confirmed+CLOSED_MINUTE_MAX_AGE if confirmed is not None else None,
+                'quote_ready':quote_ready} if closed_input else {}),
             'latency_seconds':max(0,now-confirmed) if confirmed is not None else None}
 
 

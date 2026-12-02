@@ -118,8 +118,12 @@ async def run(strategy_name: str, symbols: list, params: dict) -> None:
         max_direction_positions=config.RISK_MAX_DIRECTION_POSITIONS,
         single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY,
         daily_loss_limit_usd=config.RISK_DAILY_LOSS_LIMIT_USD,
+        daily_loss_halt_enabled=config.RISK_DAILY_LOSS_HALT_ENABLED,
     ))
     order_mgr = OrderManager(gateway, risk_gate)
+    order_mgr.block_losing_additions = config.RISK_BLOCK_LOSING_ADDITIONS
+    order_mgr.prohibit_stop_widening = config.RISK_PROHIBIT_STOP_WIDENING
+    gateway.on_stop_update = order_mgr.stop_guard.observe
 
     def emit(event_type: str, **data) -> None:
         record_auto_event(event_type, **data)
@@ -144,6 +148,7 @@ async def run(strategy_name: str, symbols: list, params: dict) -> None:
 
     collector = RealtimeCollector(symbols)
     await collector.start()
+    order_mgr.price_provider=lambda symbol: ((collector.latest().get(symbol) or {}).get('bar') or {}).get('close')
 
     strategy = build_strategy(strategy_name, **params)
     started = engine.start(strategy, symbols)

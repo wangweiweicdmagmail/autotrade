@@ -112,3 +112,6 @@ python research.py --data-dir logs backup --to /path/to/new-research-backup.sqli
 
 
 2026-11-24：新增数据库优先的`cache-ranking-day`与`rank-at`，目标日完整1m／5m直接入现有archive.sqlite3，指定时刻严格截断并使用同一生产评分；不写真实历史榜单。股票当前默认regular，指数default；具体版本与命令见[评分及历史重建](TREND_SCORE_V6.md)。
+
+
+2026-11-28：榜单历史下载／重建默认跟随`config.TV_MARKET_SESSION`（当前extended），显式`cache-ranking-day --session regular`及`rank-at --session regular`可复现旧常规盘输入；不跨时段借用缓存，不删除旧研究数据。详见[最新预热口径](PREMARKET_WARMUP_2026-11-28.md)。

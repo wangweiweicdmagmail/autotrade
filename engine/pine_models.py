@@ -3,7 +3,7 @@
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Compatibility names remain available at the original import path.
@@ -32,6 +32,11 @@ class ExecutionProfile:
 
 PROFILES = {
     "single_entry": ExecutionProfile(),
+    "single_entry_fixed_stop": ExecutionProfile(
+        name="single_entry_fixed_stop",
+        follow_pine_stop=False,
+        finish_after_trade=True,
+    ),
     "entry_bar_breakeven": ExecutionProfile(
         name="entry_bar_breakeven",
         follow_pine_stop=False,
@@ -62,20 +67,33 @@ class PineModel:
     local_only: bool = False
     interval_seconds: int = 300
     startup_candidate_field: str = ""
+    directional_fields: Mapping = field(default_factory=dict)
+    event_driven_entry: bool = False
+    quote_trigger: Mapping = field(default_factory=dict)
 
     @property
     def profile(self):
         return PROFILES[self.execution_profile]
 
-    def decode(self, values: dict) -> PineOutput:
+    @property
+    def manual_direction(self):
+        return bool(self.directional_fields)
+
+    def decode(self, values: dict, *, selected_direction=None) -> PineOutput:
         values = values or {}
-        direction = number(values.get(self.fields["direction"]))
+        selected = self.directional_fields.get(str(selected_direction)) if self.manual_direction else None
+        mapping = {**self.fields, **(selected or {})}
+        direction = number(values.get(mapping["direction"]))
         direction = int(direction) if direction in (1, -1) else 0
-        entry = number(values.get(self.fields["entry_price"]))
-        long_stop = number(values.get(self.fields["long_stop"]))
-        short_stop = number(values.get(self.fields["short_stop"]))
-        signal = number(values.get(self.fields["entry_signal"])) == 1
+        entry = number(values.get(mapping["entry_price"]))
+        long_stop = number(values.get(mapping["long_stop"]))
+        short_stop = number(values.get(mapping["short_stop"]))
+        signal = number(values.get(mapping["entry_signal"])) == 1
+        if self.manual_direction and selected is None:
+            direction, signal = 0, False
         errors = []
+        if selected is not None and direction != selected_direction:
+            errors.append("所选 Pine 方向输出与启动方向不一致")
         if signal:
             if not (number(values.get("time")) or 0) > 0:
                 errors.append("信号时间缺失或无效")
@@ -97,10 +115,10 @@ class PineModel:
             tuple(errors),
         )
 
-    def from_market(self, data: dict, *, confirmed=False) -> PineOutput:
+    def from_market(self, data: dict, *, confirmed=False, selected_direction=None) -> PineOutput:
         return self.decode(
             (data or {}).get(self.confirmed_key if confirmed else self.realtime_key)
-            or {}
+            or {}, selected_direction=selected_direction,
         )
 
     def market_bars(self, data: dict) -> dict:
@@ -116,6 +134,9 @@ class PineModel:
             "execution_profile": self.execution_profile,
             "fields": dict(self.fields),
             **({"local_only": True} if self.local_only else {}),
+            **({"manual_direction": True, "directional_fields": dict(self.directional_fields)} if self.manual_direction else {}),
+            **({"event_driven_entry": True} if self.event_driven_entry else {}),
+            **({'quote_trigger': dict(self.quote_trigger)} if self.quote_trigger else {}),
             **({"interval_seconds": self.interval_seconds} if self.interval_seconds != 300 else {}),
         }
 
@@ -133,6 +154,18 @@ class PineModelRegistry:
             raise ValueError(f"重复策略标识: {model.strategy_id}")
         if model.execution_profile not in PROFILES:
             raise ValueError(f"未知执行配置: {model.execution_profile}")
+        if type(model.event_driven_entry) is not bool:
+            raise ValueError("实时事件入场配置无效")
+        if model.event_driven_entry and model.strategy_id != "ema9_pullback" and model.quote_trigger.get('version') != 1:
+            raise ValueError("实时价格事件入场暂仅支持EMA9回踩")
+        if model.manual_direction and (
+            not isinstance(model.directional_fields, Mapping)
+            or set(model.directional_fields) != {"1", "-1"}
+            or any(not isinstance(mapping, Mapping) or set(mapping) != {"entry_signal", "direction"}
+                   or not all(isinstance(value, str) and value for value in mapping.values())
+                   for mapping in model.directional_fields.values())
+        ):
+            raise ValueError("手选方向的 Pine 字段映射不完整")
         if model.interval_seconds not in (60, 300):
             raise ValueError(f"不支持的策略 K 线周期: {model.interval_seconds}")
         required = {
@@ -202,6 +235,9 @@ class PineModelRegistry:
                 row.get("local_only", False),
                 row.get("interval_seconds", 300),
                 row.get("startup_candidate_field", ""),
+                row.get("directional_fields", {}),
+                row.get("event_driven_entry", False),
+                row.get('quote_trigger', {}),
             )
             for row in payload["strategies"]
         )

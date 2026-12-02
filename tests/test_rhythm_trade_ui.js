@@ -8,6 +8,26 @@ const now=Date.parse('2026-11-18T15:15:05Z')/1000;
 const minute=now-5;
 function tdFact(count,at=minute){return {version:1,source:'confirmed_minute_v1',id:'fact-'+at+'-'+count,known:Number.isSafeInteger(count),ready:Number.isSafeInteger(count),bar_time:at-60,confirmed_at:at,quote_bar_time:at,observed_at:at+1,count};}
 function directionFact(direction=1,vwap=direction===1?99:101){return {version:1,source:'confirmed_vwap_direction_v1',id:'vwap-'+minute,known:true,ready:true,bar_time:minute-60,confirmed_at:minute,quote_bar_time:minute,observed_at:now,close:100,vwap,direction};}
+test('confirmed minute facts stay valid without a forming-bar quote, while expiry and misalignment still reject',()=>{
+ const closed={input_contract:'closed_minute_v1',minute_confirmed_at:minute,confirmation_expires_at:minute+90,
+   quote_bar_time:null,observed_at:null};
+ assert(rhythmVwapFact({...directionFact(),...closed},now).ready);
+ assert(rhythmTdFact({...tdFact(3),...closed},now).ready);
+ assert(!rhythmVwapFact({...directionFact(),...closed},minute+91).ready);
+ assert(!rhythmVwapFact({...directionFact(),...closed,minute_confirmed_at:minute-60},now).ready);
+});
+
+test('changing a visible manual card immediately requests Quote through the synchronous context watcher',async()=>{
+ const {ui,requests,symbol}=setup();
+ ui.demoMode=false;ui.deckCollapsed=false;ui.quoteLeaseClient='isolated-client';ui.slots[0].symbol=symbol;
+ const code=fs.readFileSync(require.resolve('../console/static/app'),'utf8');
+ assert.match(code,/manualTradeContexts:\s*\{\s*flush:\s*'sync',[\s\S]*?this\.refreshQuoteLeases\(\)/);
+ ui.refreshQuoteLeases();
+ const request=requests.find(r=>r.url==='/api/market/quote-lease');
+ assert(request);assert.equal(request.body.symbol,symbol);assert.equal(request.body.ttl,30);
+ ui.deckCollapsed=true;ui.refreshQuoteLeases();
+ assert.equal(requests.filter(r=>r.url==='/api/market/quote-lease').at(-1).body.ttl,0);
+});
 function neutralBeta(td=1){return {data_contract_version:4,entry_policy:'stock_vwap_side_v1',direction_source:'confirmed_vwap_direction_v1',td_required:false,ema9_required:false,vwap_direction_required:true,td_source:'confirmed_minute_v1',evaluated_at:now,ranking_snapshot:{id:'test-minute'},beta_filter_required:false,
  beta_filter:{td_source:'confirmed_minute_v1',version:1,rule:'both_indices_absolute',ready:true,as_of:minute,snapshot_id:'test-minute',direction:0,
  absolute_ready:true,absolute_long_allowed:true,absolute_short_allowed:true,
@@ -16,6 +36,144 @@ function neutralBeta(td=1){return {data_contract_version:4,entry_policy:'stock_v
  long_allowed:td>0,short_allowed:td<0,long_reason:td>0?'':'做多要求至少一个指数TD > 0',short_reason:td<0?'':'做空要求至少一个指数TD < 0',rows:[
  {symbol:'CAPITALCOM:NAS100',ready:true,direction:0,price:100,upper:102,lower:98,ema9:100,td_ready:true,td_count:td,td_fact:tdFact(td)},
  {symbol:'CAPITALCOM:SPX500',ready:true,direction:0,price:100,upper:102,lower:98,ema9:100,td_ready:true,td_count:td,td_fact:tdFact(td)}]}};}
+test('manual card shows last trade, bid, ask and spread percent of last trade, independent of candle close',()=>{
+ const {ui,symbol}=setup();
+ ui.market[symbol].quote={contract:1,symbol,observed_at:now,price:200,price_time:now-1,
+   bid:199.9,ask:200.1,bid_observed_at:now,ask_observed_at:now};
+ const view=ui.manualQuoteView(symbol,now);
+ assert.equal(view.price,'200.00');assert.equal(view.bid,'199.90');assert.equal(view.ask,'200.10');
+ assert.equal(view.spread,'0.20');assert.equal(view.spreadPct,'0.100%');
+ assert(view.fresh);assert(view.spreadFresh);
+ ui.slots[0].symbol=symbol;
+ assert.equal(ui.calcSlot(ui.slots[0]).quoteView.price,'200.00');
+ ui.now=now-1;assert(ui.calcSlot(ui.slots[0]).quoteView.fresh); // Between UI clock ticks.
+ const html=fs.readFileSync(require.resolve('../console/static/index.html'),'utf8');
+ assert.match(html,/买一 Bid/);assert.match(html,/卖一 Ask/);assert.match(html,/slot.quoteView.spreadPct/);
+ assert.match(html,/价差占比[\s\S]*?止损[\s\S]*?slot.stopPx[\s\S]*?slot.stopDistPct.toFixed\(2\)/);
+ ui.slots[0].limitType='market';
+ assert.equal(ui.calcSlot(ui.slots[0]).quoteView.price,'200.00');
+ assert(!html.includes('class="price-value">{{ slot.close }}'));
+});
+
+test('stale last trade stays visible only as reference and does not become an entry quote through a bid/ask update',()=>{
+ const {ui,symbol}=setup();ui.market[symbol].data_mode='closed_minute_v1';
+ ui.market[symbol].quote_display={contract:1,symbol,display_only:true,observed_at:now,
+   price:null,price_time:null,last_price:100,last_price_time:now-30,
+   bid:99.5,ask:100.5,bid_observed_at:now,ask_observed_at:now};
+ let view=ui.manualQuoteView(symbol,now);
+ assert.equal(view.price,'100.00');assert.equal(view.spreadPct,'1.000%');
+ assert(!view.fresh);assert(view.bidFresh);assert(view.askFresh);assert(!view.spreadFresh);
+ assert.equal(view.status,'成交价已过期');assert(!ui.quoteEntryState(symbol,now).ready);
+ view=ui.manualQuoteView(symbol,now+16);assert(!view.bidFresh);assert(!view.askFresh);
+ ui.market[symbol].quote_display.update_mode='delayed_streaming_900';
+ assert.equal(ui.manualQuoteView(symbol,now).status,'延迟报价');
+});
+
+test('missing, crossed, zero-spread and switched-symbol quote views never invent prices or percentages',()=>{
+ const {ui,symbol}=setup();
+ assert.equal(ui.manualQuoteView(symbol,now).price,'—');
+ assert.equal(ui.manualQuoteView(symbol,now).spreadPct,'—');
+ const q={contract:1,symbol,observed_at:now,bid:100,ask:99,bid_observed_at:now,ask_observed_at:now};
+ ui.market[symbol].quote_display=q;
+ let view=ui.manualQuoteView(symbol,now);assert(view.crossed);assert.equal(view.spread,'异常');assert.equal(view.spreadPct,'—');
+ q.ask=100;q.last_price=100;q.last_price_time=now;
+ view=ui.manualQuoteView(symbol,now);assert.equal(view.spread,'0.00');assert.equal(view.spreadPct,'0.000%');
+ q.last_price=Infinity;assert.equal(ui.manualQuoteView(symbol,now).price,'—');
+ ui.market['NASDAQ:AAPL']={quote_display:q};
+ assert.equal(ui.manualQuoteView('NASDAQ:AAPL',now).bid,'—');
+ assert.equal(ui.manualQuoteView('NASDAQ:GOOGL',now).price,'—');
+});
+
+test('waiting strategy monitor displays target distance R, ages quotes and stops reusing old plan distances',()=>{
+ const {ui}=setup();
+ const instance={quote_monitor:{version:1,state:'ready',subscribed:true,price:102,price_time:now-1,
+   target_price:100,planned_stop_price:99,risk_distance:1,distance_r:2,
+   plan_ready:true,indicator_known_at:minute,plan_valid_until:minute+300}};
+ let view=ui.autoQuoteMonitor(instance,now);
+ assert(view.fresh);assert.equal(view.price,'102');assert.equal(view.distance,'2.00R');
+ assert.equal(view.target,'100');assert.equal(view.stop,'99');assert.equal(view.risk,'1');
+ view=ui.autoQuoteMonitor(instance,now+16);assert(!view.fresh);assert.equal(view.tone,'stale');assert.equal(view.distance,'—');
+ instance.quote_monitor.distance_r=-.3;
+ assert.equal(ui.autoQuoteMonitor(instance,now).distanceLabel,'已越过目标');
+ instance.quote_monitor.plan_valid_until=now;
+ assert.equal(ui.autoQuoteMonitor(instance,now).distance,'—');
+ assert.equal(ui.autoQuoteMonitor({},now).tone,'waiting');
+});
+
+test('live Quote moves from unfilled strategy monitor to filled order batch, including partial fills but not closed history',()=>{
+ const {ui}=setup();ui.demoMode=false;
+ assert(ui.lotHasLiveQuote({state:'ACTIVE',filled_qty:1}));
+ assert(ui.lotHasLiveQuote({state:'PENDING',filled_qty:1}));
+ assert(ui.lotHasLiveQuote({state:'CLOSING',filled_qty:1}));
+ assert(!ui.lotHasLiveQuote({state:'PENDING',filled_qty:0}));
+ assert(!ui.lotHasLiveQuote({state:'CLOSED',filled_qty:100}));
+ const html=fs.readFileSync(require.resolve('../console/static/index.html'),'utf8');
+ assert.match(html,/!instanceHasPosition\(i\)[^>]*[\s\S]*?class="strategy-quote-strip"/);
+ assert.match(html,/lotHasLiveQuote\(row\)[\s\S]*?manualQuoteView\(row.symbol\)[\s\S]*?aria-label="持仓实时报价"/);
+ ui.demoMode=true;assert(!ui.lotHasLiveQuote({state:'ACTIVE',filled_qty:1}));
+});
+
+test('Quote subscription, executable price, confirmation and trading session have independent checklist results',()=>{
+ const {ui,symbol}=setup();productionAdmission(ui,symbol);
+ const d=ui.market[symbol];d.data_mode='closed_minute_v1';
+ d.quote_status={symbols:[symbol]};
+ d.quote_display={contract:1,symbol,observed_at:now,last_price:100,last_price_time:now-30,bid:99.9,ask:100.1};
+ const row={...ui.slots[0],side:'long',limitPx:100,stopPx:98};
+ let checks=ui.manualEntryChecks(row);
+ assert(checks.find(c=>c.key==='data').ok);
+ assert(!checks.find(c=>c.key==='price').ok);
+ assert(checks.find(c=>c.key==='confirmed').ok);
+ assert(checks.find(c=>c.key==='session').ok);
+ d.quote={contract:1,symbol,price:100,price_time:now-1,observed_at:now};
+ d.quote_display=d.quote;d.bar={time:minute-600,close:90};
+ assert(ui.quoteEntryState(symbol,now).ready); // No candle, session or direction predicate here.
+ ui.entryCandidates.rows[0].direction_fact.ready=false;
+ checks=ui.manualEntryChecks(row);
+ assert(checks.find(c=>c.key==='data').ok);assert(checks.find(c=>c.key==='price').ok);
+ assert(!checks.find(c=>c.key==='confirmed').ok);
+ ui.manualEntryWindow=()=>({ready:false,reason:'常规盘外'});
+ checks=ui.manualEntryChecks(row);assert(checks.find(c=>c.key==='data').ok);assert(!checks.find(c=>c.key==='session').ok);
+ d.quote_status.symbols=[];assert(!ui.quoteSubscriptionState(symbol,now).ready);
+});
+
+test('trading window follows Eastern time, configured opening gate and session boundaries independently of Quote',()=>{
+ const {ui}=setup();const at=t=>Date.parse('2026-11-18T'+t+'-05:00')/1000;
+ const snapshot={entry_timing:{version:1,entry_start:'09:30'}};
+ assert(!ui.manualEntryWindow(snapshot,at('09:29:59')).ready);
+ assert(ui.manualEntryWindow(snapshot,at('09:30:00')).ready);
+ assert(!ui.manualEntryWindow(snapshot,at('16:00:00')).ready);
+ snapshot.entry_timing.entry_start='09:45';assert(!ui.manualEntryWindow(snapshot,at('09:44:59')).ready);
+ assert(ui.manualEntryWindow(snapshot,at('09:45:00')).ready);
+ assert(!ui.manualEntryWindow(snapshot,Date.parse('2026-11-21T10:00:00-05:00')/1000).ready);
+});
+
+test('manual 20 dollar selection changes sizing and the submitted budget, not system defaults',async()=>{
+ const {ui,symbol,requests}=setup();productionAdmission(ui,symbol);
+ ui.status.risk_per_trade_usd=500;ui.status.entry_risk_override_version=1;
+ assert.equal(ui.calcSlot(ui.slots[0]).riskBudget,500);
+ ui.setManualRisk(0,20);
+ const row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.qty,10);assert.equal(row.risk,20);
+ assert(ui.manualEntryChecks(row).every(c=>c.ok));
+ await ui.placeOrder(row);
+ assert.equal(requests[0].body.risk_usd,20);assert.equal(requests[0].body.qty,10);
+ assert.equal(ui.status.risk_per_trade_usd,500);
+});
+
+test('changed risk during confirmation, cleared risk and an old server cannot submit a default-sized order',async()=>{
+ const {ui,symbol,requests}=setup();productionAdmission(ui,symbol);
+ ui.status.risk_per_trade_usd=500;ui.status.entry_risk_override_version=1;
+ ui.setManualRisk(0,20);const row=ui.calcSlot(ui.slots[0]);
+ ui.confirmSlowMarketEntry=async()=>{ui.slots[0].riskBudget=10;return true;};
+ await ui.placeOrder(row);assert.equal(requests.length,0);
+ ui.setManualRisk(0,undefined);assert(!ui.calcSlot(ui.slots[0]).ready);
+ ui.setManualRisk(0,20);delete ui.status.entry_risk_override_version;
+ assert(!ui.calcSlot(ui.slots[0]).ready);
+ assert.match(ui.calcSlot(ui.slots[0]).blockReason,/重启/);
+ const html=fs.readFileSync(require.resolve('../console/static/index.html'),'utf8');
+ assert.match(html,/slot\.orderType === 'LMT'" class="tile-quote"/);
+ assert.equal((html.match(/class="stop quote-val"/g)||[]).length,0);
+});
+
 function setup(storage={}){
   let options;const requests=[],charts=[];
   class Clock extends Date{constructor(...args){super(...(args.length?args:[now*1000]));}static now(){return now*1000;}}
@@ -25,19 +183,44 @@ function setup(storage={}){
     fetch:async(url,r)=>{const body=JSON.parse(r.body);requests.push({url,body});return{ok:true,json:async()=>url==='/api/settings'?{candidate_order_protection:body.candidate_order_protection,intelligent_exit:body.intelligent_exit}:{lot:{}}};},
   });
   const symbol='NASDAQ:NVDA';
-  const ui={...options.data(),...options.methods,equity:100000,riskUsd:1000,
+  const ui={...options.data(),...options.methods,equity:100000,riskUsd:500,
     market:{[symbol]:{bar:{time:minute,close:100,low:99,high:101},ts_c:{atr:2},ts:{atr:50,ema_9:99},price_observed_at:now,
       market_1m:{bar_c:{time:minute-60}},candidate_st_1m_c:{version:1,time:minute-60,price:98,direction:1,atr_period:10,multiplier:3,interval_seconds:60,session:'regular'}}},
-    status:{candidate_beta_filter_version:1,intelligent_exit_version:1,candidate_protection_live_version:1,candidate_order_policy_version:1,max_order_qty:100000,manual_stop_modes:['atr_2','vwap_sigma'],connected:true,market_running:true,market_stale:false,total_risk_usd:0,long_risk_usd:0,short_risk_usd:0,max_total_risk_usd:2200,max_direction_risk_usd:1100},lots:[],tvShow:s=>charts.push(s),
+    status:{candidate_beta_filter_version:1,intelligent_exit_version:2,candidate_protection_live_version:1,candidate_order_policy_version:1,max_order_qty:100000,manual_stop_modes:['atr_1','vwap_sigma'],connected:true,market_running:true,market_stale:false,total_risk_usd:0,long_risk_usd:0,short_risk_usd:0,max_total_risk_usd:2200,max_direction_risk_usd:1100},lots:[],tvShow:s=>charts.push(s),
     $message:{success(){},warning(){},error(e){throw Error(e);}},tradeHeaders:()=>({}),checkWrite403(){},
     confirmSlowMarketEntry:async()=>true};
   // Existing tests isolate their original gates; the new filter has explicit coverage below.
   ui.slots[0].vwapOutsideOnly=false;
+  // Existing ATR scenarios choose ATR explicitly; the default sigma is covered below.
+  ui.slots[0].stopMode='atr_1';
   const frame={tracks:[{symbol,aligned:true,points:[[minute-60,100,99,2,100,101,99,100,2,'outside_progress',1]]}]};
-  return{ui,frame,symbol,requests,charts};
+  return{ui,frame,symbol,requests,charts,options};
 }
 
-test('panel open previews a five-minute 2ATR stop and submits only after the manual action',async()=>{
+test('recent minute reference enables manual sizing without Quote and expires without renewing its time',()=>{
+ const {ui,symbol}=setup();allSymbolManual(ui,symbol);ui.status.manual_entry_price_version=1;
+ const data=ui.market[symbol];data.data_mode='closed_minute_v1';
+ data.entry_reference={version:1,policy:'manual_recent_price_60s_v1',symbol,ready:true,
+   source:'minute_close',price:100,at:now-59,
+   bar:{time:minute-60,open:99,high:101,low:98,close:100}};
+ const before=JSON.stringify(data),q=ui.quoteEntryState(symbol,now);
+ assert(q.ready);assert.equal(q.reason,'');assert.equal(q.price,100);
+ assert(!ui.quoteSubscriptionState(symbol,now).ready);
+ const view=ui.manualPricingData(symbol,now);
+ assert.equal(view.bar.close,100);assert.equal(view.price_observed_at,now-59);
+ assert.equal(JSON.stringify(data),before);
+ const display=ui.manualQuoteView(symbol,now);
+ assert.equal(display.price,'100.00');assert.equal(display.priceLabel,'价格参考');assert(display.fresh);
+ assert.equal(display.bid,'—');assert.equal(display.ask,'—');
+ ui.status.market_stale=true; // Unrelated whole-pool health must not delay this stock.
+ const card=ui.calcSlot(ui.slots[0]);assert(card.ready,card.blockReason);
+ assert(ui.manualEntryChecks(card).every(check=>check.ok));
+ assert.equal(card.qty,250);assert.equal(card.stopPx,98);
+ assert(!ui.quoteEntryState(symbol,now+2).ready);
+ assert(!ui.manualQuoteView(symbol,now+2).fresh);
+});
+
+test('panel open previews a five-minute 1ATR stop and submits only after the manual action',async()=>{
   const {ui,frame,symbol,requests,charts}=setup();
   ui.deckCollapsed=true;
   ui.openRhythmTrade({symbol,frame});
@@ -47,15 +230,15 @@ test('panel open previews a five-minute 2ATR stop and submits only after the man
   assert.equal(requests.length,0);
   assert.deepEqual(charts,[]);
   const row=ui.calcSlot(ui.slots[0]);
-  assert(row.ready);assert.equal(row.stopPx,96);assert.equal(row.qty,250);assert.equal(row.atr,2);
+  assert(row.ready);assert.equal(row.stopPx,98);assert.equal(row.qty,250);assert.equal(row.atr,2);
   await ui.placeOrder(row);
   assert.equal(requests.length,1);
   assert.equal(requests[0].url,'/api/lots/limit-stop');
   assert.equal(requests[0].body.limit_type,'market');
   assert.equal(requests[0].body.entry_mode,'rhythm_atr');
   assert.equal(requests[0].body.side,'long');
-  assert.equal(requests[0].body.stop_px,96);
-  assert.match(requests[0].body.reason,/5分钟2×ATR/);
+  assert.equal(requests[0].body.stop_px,98);
+  assert.match(requests[0].body.reason,/5分钟1×ATR/);
 });
 
 test('rhythm pricing follows updated five-minute ATR and ignores VWAP width, neutral plans cannot submit',async()=>{
@@ -67,7 +250,7 @@ test('rhythm pricing follows updated five-minute ATR and ignores VWAP width, neu
   ui.market[symbol].ts_c.atr=1.5;
   frame.tracks[0].points[0][3]=300;
   const row=ui.calcSlot(ui.slots[0]);
-  assert.equal(row.limitPx,103);assert.equal(row.stopPx,100);
+  assert.equal(row.limitPx,103);assert.equal(row.stopPx,100.99);
   frame.tracks[0].points[0][10]=0;
   const neutral=ui.calcSlot(ui.slots[0]);assert.equal(neutral.ready,false);
   await ui.placeOrder(neutral);
@@ -77,9 +260,9 @@ test('rhythm pricing follows updated five-minute ATR and ignores VWAP width, neu
 test('rhythm card uses the ordinary market stop outside the five-minute candle on both sides',()=>{
   const {ui,frame,symbol}=setup();ui.openRhythmTrade({symbol,frame});
   ui.market[symbol].bar.low=95;ui.market[symbol].bar.high=105;
-  let row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.stopPx,94.99);assert.equal(row.qty,199);
+  let row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.stopPx,94.99);assert.equal(row.qty,99);
   frame.tracks[0].points[0][10]=-1;
-  row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.stopPx,105.01);assert.equal(row.qty,199);
+  row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.stopPx,105.01);assert.equal(row.qty,99);
   ui.market[symbol].ts_c.atr=null;
   assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
 });
@@ -91,7 +274,7 @@ test('manual entries take only candidate direction and can choose sigma without 
  ui.market[symbol].ts.direction=-1; // ST cannot reverse the selected candidate trend.
  ui.market[symbol].bar.low=95;ui.market[symbol].bar.high=105;
  let row=ui.calcSlot(ui.slots[0]);assert.equal(row.side,'long');assert.equal(row.stopPx,94.99);
- ui.slots[0].stopMode='vwap_sigma';row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.stopPx,98);assert.equal(row.qty,500);
+ ui.slots[0].stopMode='vwap_sigma';row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.stopPx,98);assert.equal(row.qty,250);
  await ui.placeOrder(row);assert.equal(requests[0].body.manual_stop_mode,'vwap_sigma');
  assert.equal(requests[0].body.market_direction_mode,'candidate');
  ui.entryCandidates.rows=[];assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
@@ -170,13 +353,13 @@ test('the default track market card works from live admission without opening th
  const {ui,symbol}=setup();productionAdmission(ui,symbol);
  assert.equal(ui.slots[0].limitType,'rhythm_market');assert.equal(ui.rhythmFrame,null);
  let row=ui.calcSlot(ui.slots[0]);assert(row.ready);assert.equal(row.tdCount,1);
- assert.equal(row.limitPx,100);assert.equal(row.stopPx,96);
+ assert.equal(row.limitPx,100);assert.equal(row.stopPx,98);
 });
 
 test('TD counts do not gate either direction or either stop mode',()=>{
  for(const [direction,td,allowed] of [[1,0,true],[1,1,true],[1,2,true],[1,-1,true],[-1,0,true],[-1,-1,true],[-1,-2,true],[-1,1,true],[1,null,true]]){
   const {ui,symbol}=setup();productionAdmission(ui,symbol,td,direction);
-  for(const mode of ['atr_2','vwap_sigma']){
+  for(const mode of ['atr_1','vwap_sigma']){
    ui.slots[0].stopMode=mode;const row=ui.calcSlot(ui.slots[0]);assert.equal(row.ready,allowed);
    if(!allowed){assert.equal(row.qty,0);assert.match(row.blockReason,/TD/);}
   }
@@ -204,7 +387,7 @@ test('track market sizing respects the configured 140 percent cap on both sides'
 test('budget excess blocks entry, while an existing same-symbol batch permits a separate addition',async()=>{
  const {ui,symbol,requests}=setup();productionAdmission(ui,symbol);
  const row=ui.calcSlot(ui.slots[0]);assert(ui.manualEntryChecks(row).every(c=>c.ok));
- ui.status.long_risk_usd=200;
+ ui.status.long_risk_usd=1000;
  assert(!ui.manualEntryChecks(row).find(c=>c.key==='risk').ok);
  await ui.placeOrder(row);assert.equal(requests.length,0);
  ui.status.long_risk_usd=0;ui.lots=[{symbol,state:'PENDING',filled_qty:0}];
@@ -259,7 +442,7 @@ test('only actual opposite unfinished orders block entry; TD and closed history 
 
 
 
-test('intelligent exit master switch is saved separately and does not open an entry card',async()=>{
+test('intelligent breakeven master switch is saved separately and does not open an entry card',async()=>{
  const {ui,requests}=setup();ui.deckCollapsed=true;
  assert.equal(ui.intelligentExit.enabled,false);
  await ui.saveIntelligentExit('enabled',true);
@@ -270,7 +453,24 @@ test('intelligent exit master switch is saved separately and does not open an en
  assert.equal(requests.length,2);assert(requests.every(r=>r.url==='/api/settings'));
 });
 
-test('an older server cannot accept the new intelligent exit switch',async()=>{
+test('intelligent breakeven saves timer and distance trail independently while preserving the deadline',async()=>{
+ const {ui,requests}=setup();
+ await ui.saveIntelligentExit('enabled',true);
+ await ui.saveIntelligentExit('timed_breakeven_enabled',false);
+ await ui.saveIntelligentExit('trailing_enabled',false);
+ assert.equal(requests.length,3);
+ assert.equal(ui.intelligentExit.version,2);
+ assert.equal(ui.intelligentExit.enabled,true);
+ assert.equal(ui.intelligentExit.timed_breakeven_enabled,false);
+ assert.equal(ui.intelligentExit.trailing_enabled,false);
+ assert.equal(ui.intelligentExit.breakeven_minutes,5);
+ const html=fs.readFileSync(require.resolve('../console/static/index.html'),'utf8');
+ assert(html.includes('满十分钟强制保本'));
+ assert(html.includes('止损到成本即完成'));
+ assert(!html.includes('个股确认一分钟TD反向达3'));
+});
+
+test('an older server cannot accept the new intelligent breakeven switch',async()=>{
  const {ui,requests}=setup();delete ui.status.intelligent_exit_version;
  await ui.saveIntelligentExit('enabled',true);
  assert.equal(requests.length,0);assert.equal(ui.intelligentExit.enabled,false);
@@ -350,7 +550,7 @@ test('VWAP limit choices mirror long and short and submit LMT intent with fixed 
   ui.setCandidateOrderType(0,'LMT');ui.slots[0].limitLevel=level;
   const row=ui.calcSlot(ui.slots[0]);assert(row.ready,row.blockReason);
   const price=level==='vwap'?(sign===1?99:101):(sign===1?101:99);
-  assert.equal(row.limitPx,price);assert.equal(row.qty,Math.floor(1000/Math.abs(price-row.stopPx)));
+  assert.equal(row.limitPx,price);assert.equal(row.qty,Math.floor(500/Math.abs(price-row.stopPx)));
   await ui.placeOrder(row);assert.equal(requests.length,1);
   assert.equal(requests[0].body.limit_type,'vwap_limit');assert.equal(requests[0].body.vwap_limit_level,level);
   assert.equal(requests[0].body.limit_px,price);
@@ -379,4 +579,214 @@ test('manual side-view orders retain their source and use VWAP even when ranking
  const preview=ui.calcSlot(ui.slots[0]);assert(preview.ready,preview.blockReason);assert.equal(preview.side,'short');
  assert.equal(preview.candidateView,'long');await ui.placeOrder(preview);
  assert.equal(requests.length,1);assert.equal(requests[0].body.candidate_view,'long');assert.equal(requests[0].body.side,'short');
+});
+
+
+function allSymbolManual(ui,symbol,direction=1) {
+ productionAdmission(ui,symbol,1,direction);
+ ui.status.manual_entry_scope='manual_all_symbols_v1';
+ ui.manualEntryCandidates={...ui.entryCandidates,entry_scope:'manual_all_symbols_v1',candidate_membership_required:false,
+   ranking_snapshot:null,rows:ui.entryCandidates.rows.map(row=>({...row,rank:null,entry_scope:'manual_all_symbols_v1'}))};
+ ui.entryCandidates={ready:false,reason:'榜单未齐',rows:[]};
+}
+
+function userSideManual(ui,symbol){
+ allSymbolManual(ui,symbol);
+ ui.status.manual_entry_direction_version=1;
+ Object.assign(ui.manualEntryCandidates,{data_contract_version:5,entry_policy:'manual_user_side_v1',
+  direction_source:'user_selected_v1',user_direction_allowed:true,vwap_direction_required:false});
+ ui.manualEntryCandidates.rows.forEach(row=>Object.assign(row,{recommended_side:row.side,recommended_direction:row.direction,
+  recommendation_fact:row.direction_fact}));
+}
+
+test('new manual cards default to one sigma with mirrored risk sizing and submit that exact stop mode',async()=>{
+ for(const side of ['long','short'])for(const orderType of ['MKT','LMT']){
+  const {ui,symbol,options,requests}=setup();userSideManual(ui,symbol);
+  const slot=ui.slots[0],fresh=options.data().slots[0];
+  assert.equal(fresh.stopMode,'vwap_sigma');slot.stopMode=fresh.stopMode;slot.orderType=orderType;
+  ui.market[symbol].bar.low=90;ui.market[symbol].bar.high=110;
+  ui.manualEntryCandidates.rows[0].sigma=1.25;
+  ui.setManualEntrySide(0,side);
+  let row=ui.calcSlot(slot);assert(row.ready,row.blockReason);
+  assert.equal(row.stopPx,row.limitPx+(side==='long'?-1.25:1.25));
+  assert.equal(row.qty,400);assert.equal(row.risk,500);
+  delete slot.stopMode; // A missing draft field uses the same page default.
+  row=ui.calcSlot(slot);assert(row.ready,row.blockReason);assert.equal(row.manualStopMode,'vwap_sigma');
+  await ui.placeOrder(row);
+  assert.equal(requests.length,1);assert.equal(requests[0].body.manual_stop_mode,'vwap_sigma');
+  slot.stopMode='atr_1';assert.equal(ui.calcSlot(slot).manualStopMode,'atr_1');
+ }
+});
+
+test('user can override the suggestion with mirrored sizing; later advice never replaces the selected side',async()=>{
+ const {ui,symbol,requests}=setup();userSideManual(ui,symbol);
+ const slot=ui.slots[0];assert.equal(ui.calcSlot(slot).side,'long');
+ ui.setManualEntrySide(0,'short');assert.equal(requests.length,0);
+ const row=ui.calcSlot(slot);assert(row.ready,row.blockReason);
+ assert.equal(row.side,'short');assert.equal(row.recommendedSide,'long');
+ assert.equal(row.stopPx,102);assert.equal(row.qty,250);
+ assert(ui.manualEntryChecks(row).every(c=>c.ok));
+ ui.manualEntryCandidates.rows[0].recommended_side='short';
+ assert.equal(ui.calcSlot(slot).side,'short');
+ ui.manualEntryCandidates.rows[0].recommended_side='long';
+ assert.equal(ui.calcSlot(slot).side,'short');
+ await ui.placeOrder(ui.calcSlot(slot));
+ assert.equal(requests.length,1);assert.equal(requests[0].body.side,'short');
+ assert.equal(requests[0].body.market_direction_mode,'manual');assert.equal(requests[0].body.range_direction_confirmed,false);
+ ui.setManualEntrySide(0,'long');const long=ui.calcSlot(slot);
+ assert.equal(long.side,'long');assert.equal(long.stopPx,98);assert.equal(long.qty,250);
+});
+
+test('selected side controls limit rails, and a direction change during confirmation prevents submission',async()=>{
+ const {ui,symbol,requests}=setup();userSideManual(ui,symbol);
+ const slot=ui.slots[0];slot.orderType='LMT';slot.limitLevel='upper';
+ ui.setManualEntrySide(0,'short');assert.equal(slot.limitLevel,'lower');
+ let row=ui.calcSlot(slot);assert(row.ready,row.blockReason);assert.equal(row.limitPx,97);
+ ui.confirmSlowMarketEntry=async()=>{slot.manualDirection={symbol,side:'long'};return true;};
+ await ui.placeOrder(row);assert.equal(requests.length,0);
+});
+
+test('missing advice and an unavailable DC board cannot block a priced user-directed ATR market order',()=>{
+ const {ui,symbol}=setup();userSideManual(ui,symbol);
+ const candidate=ui.manualEntryCandidates.rows[0];
+ candidate.direction_fact={ready:false};candidate.side=null;candidate.recommended_side=null;
+ const slot=ui.slots[0];slot.candidateSort='dc_breakout';ui.manualDcEntryViews={};
+ assert(!ui.calcSlot(slot).ready);
+ ui.setManualEntrySide(0,'short');const row=ui.calcSlot(slot);
+ assert(row.ready,row.blockReason);assert(ui.manualEntryChecks(row).every(c=>c.ok));
+ slot.stopMode='vwap_sigma';assert(!ui.calcSlot(slot).ready);
+});
+
+test('manual ticker input covers the full available pool and uses exact case-insensitive symbols',()=>{
+ const {ui,symbol,options}=setup();allSymbolManual(ui,symbol);
+ ui.market['NASDAQ:MSFT']={};
+ ui.confirmedVwap={rows:{'NASDAQ:NVDA':{},'NASDAQ:AMD':{}}};
+ Object.defineProperty(ui,'watchlist',{get:()=>options.computed.watchlist.call(ui)});
+ Object.defineProperty(ui,'manualSymbols',{get:()=>options.computed.manualSymbols.call(ui)});
+ assert.deepEqual(Array.from(ui.manualSymbols),['NASDAQ:AMD','NASDAQ:MSFT','NASDAQ:NVDA']);
+ ui.normalizeManualSymbol(0,'msft');assert.equal(ui.slots[0].symbol,'NASDAQ:MSFT');
+ ui.normalizeManualSymbol(0,'newticker');assert.equal(ui.slots[0].symbol,'NEWTICKER');
+ ui.selectRefs[0]={query:' nvda '};ui.confirmSelect(0);assert.equal(ui.slots[0].symbol,symbol);
+ ui.selectRefs[0]={query:'NV'};ui.confirmSelect(0);assert.equal(ui.slots[0].symbol,'NV');
+});
+
+test('manual card can submit an off-board stock with either order type while retaining VWAP side',async()=>{
+ for(const direction of [1,-1])for(const orderType of ['MKT','LMT']){
+  const {ui,symbol,requests}=setup();allSymbolManual(ui,symbol,direction);
+  ui.slots[0].orderType=orderType;
+  ui.slots[0].limitLevel=direction===1?'upper':'lower';
+  const row=ui.calcSlot(ui.slots[0]);assert(row.ready,row.blockReason);
+  assert.equal(row.side,direction===1?'long':'short');
+  assert(ui.manualEntryChecks(row).every(check=>check.ok));
+  assert.equal(ui.manualEntryChecks(row).find(c=>c.key==='candidate').label,'手动标的');
+  await ui.placeOrder(row);assert.equal(requests.length,1);
+  assert.equal(requests[0].body.limit_type,orderType==='MKT'?'market':'vwap_limit');
+ }
+});
+
+test('off-board manual cards retain data, risk and confirmation-time direction checks',async()=>{
+ const {ui,symbol,requests}=setup();allSymbolManual(ui,symbol);
+ const row=ui.calcSlot(ui.slots[0]);assert(row.ready);
+ ui.status.total_risk_usd=2200;
+ assert.equal(ui.manualEntryChecks(row).find(c=>c.key==='risk').ok,false);
+ ui.status.total_risk_usd=0;
+ ui.confirmSlowMarketEntry=async()=>{
+  const candidate=ui.manualEntryCandidates.rows[0];
+  candidate.direction_fact.vwap=candidate.vwap=101;
+  candidate.direction_fact.direction=candidate.direction=-1;
+  candidate.side='short';return true;
+ };
+ await ui.placeOrder(row);assert.equal(requests.length,0);
+ ui.market[symbol].price_observed_at=now-46;
+ assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
+});
+
+
+test('a missing or mismatched manual scope cannot fall back to an unrestricted card',()=>{
+ const {ui,symbol}=setup();allSymbolManual(ui,symbol);
+ ui.manualEntryCandidates.entry_scope='old-rule';
+ assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
+ delete ui.status.manual_entry_scope;
+ assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
+});
+
+
+test('the one-ATR card waits for matching server support instead of submitting to an old server',async()=>{
+ const {ui,symbol,requests}=setup();productionAdmission(ui,symbol);
+ ui.status.manual_stop_modes=['atr_2','vwap_sigma'];
+ const row=ui.calcSlot(ui.slots[0]);
+ assert.equal(row.ready,false);assert.match(row.blockReason,/加载1×ATR/);
+ await ui.placeOrder(row);assert.equal(requests.length,0);
+});
+
+
+test('ten-minute forced exit voice uses the deadline instead of the five-minute early setting',()=>{
+ const {ui}=setup(),speech=[];ui.speak=t=>speech.push(t);ui.$notify=()=>{};
+ ui.lots=[{lot_id:'forced',symbol:'NASDAQ:TEST',state:'CLOSED',exit_reason:'intelligent_ten_minute_breakeven',
+  signal_snapshot:{intelligent_exit:{last_decision:{breakeven_minutes:5}}}}];
+ ui.checkBreakeven();ui.checkBreakeven();
+ assert.equal(speech.length,1);assert(speech[0].includes('10分钟'));assert(!speech[0].includes('5分钟'));
+});
+
+test('intelligent trail exit is not announced as an achieved cost stop',()=>{
+ const {ui}=setup(),speech=[],notices=[];ui.speak=t=>speech.push(t);ui.$notify=t=>notices.push(t);
+ ui.lots=[{lot_id:'trail',symbol:'NASDAQ:TEST',state:'CLOSED',exit_reason:'intelligent_initial_risk_trailing',breakeven_reached:false,
+  signal_snapshot:{intelligent_exit:{last_decision:{breakeven_minutes:5}}}}];
+ ui.checkBreakeven();ui.checkBreakeven();
+ assert.equal(speech.length,1);assert(speech[0].includes('跟踪规则平仓'));
+ assert(notices[0].message.includes('跟踪保护目标'));assert(!speech[0].includes('已自动保本'));
+});
+
+test('successful forced cost stop announces ten minutes only once',()=>{
+ const {ui}=setup(),speech=[];ui.speak=t=>speech.push(t);ui.$notify=()=>{};
+ ui.lots=[{lot_id:'cost',symbol:'NASDAQ:TEST',state:'ACTIVE',breakeven_reached:true,
+  signal_snapshot:{intelligent_exit:{breakeven_completed:true,timed_breakeven_done:true,completion_source:'ten_minute_deadline',breakeven_minutes:5}}}];
+ ui.checkBreakeven();ui.checkBreakeven();
+ assert.equal(speech.length,1);assert(speech[0].includes('持仓10分钟，已自动保本'));
+});
+
+
+test('manual preview uses the remaining daily allowance and never falls back to 500 when exhausted',()=>{
+ const {ui,frame,symbol,options}=setup();
+ ui.status={...ui.status,daily_loss_halt_enabled:true,risk_per_trade_usd:500,available_entry_risk_usd:200};
+ ui.riskUsd=options.computed.riskUsd.call(ui);assert.equal(ui.riskUsd,200);
+ ui.openRhythmTrade({symbol,frame});const row=ui.calcSlot(ui.slots[0]);
+ assert.equal(row.qty,100);assert.equal(row.risk,200);
+ ui.status.available_entry_risk_usd=0;assert.equal(options.computed.riskUsd.call(ui),0);
+ delete ui.status.available_entry_risk_usd;assert.equal(options.computed.riskUsd.call(ui),0);
+});
+
+
+test('server-disabled single-direction guard permits opposite holdings without a card blocker',()=>{
+ const {ui,symbol}=setup();productionAdmission(ui,symbol);
+ ui.status.single_direction_only=false;
+ ui.status.direction_position_counts={long:0,short:1};
+ const row=ui.calcSlot(ui.slots[0]);
+ assert(row.ready&&row.qty>0);
+ const checks=ui.manualEntryChecks(row);
+ assert(!checks.some(c=>c.key==='direction_consistency'));
+ assert(checks.every(c=>c.ok));
+});
+
+test('DC card previews and submits the accepted DC side even when VWAP is opposite, including position fills',async()=>{
+ for(const direction of [1,-1])for(const count of [0,2]){
+  const {ui,symbol,requests}=setup();allSymbolManual(ui,symbol,-direction);
+  ui.status.manual_dc_entry_version=1;
+  const base=ui.manualEntryCandidates,row=base.rows[0];
+  const snapshot={...base,entry_scope:'manual_dc_breakout_v1',candidate_membership_required:true,
+   entry_policy:'dc_breakout_side_v1',direction_source:'confirmed_dc_breakout_v1',vwap_direction_required:false,
+   candidate_sort:'dc_breakout',ranking_snapshot:{id:'dc-test',as_of:minute},as_of:minute,
+   rows:[{...row,rank:1,direction,side:direction===1?'long':'short',price_fact:row.direction_fact,
+    entry_allowed:true,quote_ready:true,direction_fact:{version:1,source:'confirmed_dc_breakout_v1',ready:true,known:true,
+     direction,count,position:.8*direction,bar_time:minute-60,confirmed_at:minute,snapshot_id:'dc-test'}}]};
+  ui.manualDcEntryViews={mixed:snapshot};ui.slots[0].candidateSort='dc_breakout';
+  const preview=ui.calcSlot(ui.slots[0]);assert(preview.ready,preview.blockReason);
+  assert.equal(preview.side,direction===1?'long':'short');
+  assert(ui.manualEntryChecks(preview).every(c=>c.ok));
+  assert(ui.manualEntryChecks(preview).some(c=>c.key==='dc_direction'));
+  await ui.placeOrder(preview);assert.equal(requests.length,1);
+  assert.equal(requests[0].body.candidate_sort,'dc_breakout');assert.equal(requests[0].body.side,preview.side);
+  delete ui.status.manual_dc_entry_version;
+  assert.equal(ui.calcSlot(ui.slots[0]).ready,false);
+ }
 });

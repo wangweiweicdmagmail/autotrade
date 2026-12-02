@@ -2,7 +2,10 @@
 import asyncio
 from datetime import datetime
 import pytest
-from engine.ranking_replay import cache_day,cached_input,replay_inputs,rank_at,day_bounds
+from engine.ranking_replay import cache_day as _cache_day,cached_input,replay_inputs as _replay_inputs,rank_at as _rank_at,day_bounds
+cache_day=lambda *a,**kw:_cache_day(*a,market_session="regular",**kw)
+replay_inputs=lambda *a,**kw:_replay_inputs(*a,market_session="regular",**kw)
+rank_at=lambda *a,**kw:_rank_at(*a,market_session="regular",**kw)
 from engine.research_store import ResearchStore
 from engine.research_calendar import ET
 from .conftest import run
@@ -11,7 +14,7 @@ DAY='2026-10-07';PLAN,START,END=day_bounds(DAY);OPEN=PLAN['regular_open'];CLOSE=
 
 def dataset(interval):
     seconds=60 if interval=='1m' else 300
-    warm=4 if interval=='1m' else 30
+    warm=80 if interval=='1m' else 30
     prev=OPEN-63000
     stamps=[prev-seconds*(warm-i) for i in range(warm)]+list(range(OPEN,CLOSE,seconds))
     return {'metadata':{'timezone':'America/New_York','minmove':1,'pricescale':100,'type':'stock','resolved_symbol':SYMBOL},
@@ -40,9 +43,9 @@ def test_asof_inputs_use_only_closed_bars_and_keep_whole_day_in_database(tmp_pat
     run(cache_day(store,DAY,[SYMBOL],set(),tmp_path/'unused',fetch=fetch,now=END+1))
     at=OPEN+600
     inputs=replay_inputs(store,DAY,at,[SYMBOL],set());data=inputs['datasets'][SYMBOL]
-    assert len(data['bars'])==14 and len(data['five_bars'])==32
+    assert len(data['bars'])==90 and len(data['five_bars'])==32
     assert data['bars'][-1]['time']==OPEN+540 and data['five_bars'][-1]['time']==OPEN+300
-    assert len(cached_input(store,SYMBOL,'1m','regular',DAY)[1])==394
+    assert len(cached_input(store,SYMBOL,'1m','regular',DAY)[1])==470
     assert inputs['sources'][SYMBOL]['input_digest']
     result=run(rank_at(store,DAY,'09:40',[SYMBOL],set()))
     assert result['as_of']==at and result['scoring']['model']=='opening15_midpoint_v7'

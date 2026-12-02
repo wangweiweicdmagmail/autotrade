@@ -152,6 +152,8 @@ def test_index_change_during_stock_entry_does_not_create_a_new_gate(tmp_path, st
             for symbol,td in zip(BETA_SYMBOLS,(-1,0)):live[symbol]['rhythm_confirmed_1m']['td_count']=td
     if stage == 'risk_wait':
         async def pnl(): update(); return 0
+        from dataclasses import replace as _replace_risk
+        mgr._risk.cfg = _replace_risk(mgr._risk.cfg, daily_loss_halt_enabled=True)
         mgr._gw.realized_pnl = pnl
     else:
         save = mgr._save

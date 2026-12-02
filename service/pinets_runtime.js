@@ -5,11 +5,19 @@ const path = require('node:path');
 const { loadPineModels, outputFromPeriod } = require('./pine_models');
 
 const versions = {
-  e9: '12.0', e20: '1.0', e7v2: '3.0', golden: '1.0', trend: '28.0', fvg: '7.0',
-  smart: '1.0', attack: '18.0', vwap_pullback: '1.2', opening_position: '2.0',
+  e9: '13.0', e9pb: '1.1', e20: '1.1', e7v2: '3.1', golden: '1.1', trend: '28.0', fvg: '7.0',
+  smart: '1.0', attack: '18.1', vwap_pullback: '1.3', opening_position: '2.0', st_consistency: '1.0', dc_breakout: '2.0',
 };
-const sourceFiles = { opening_position: 'opening-range-position.pine', golden: 'large-candle-retracement.pine', vwap_pullback: 'vwap-outer-pullback-1m.pine' };
+const sourceFiles = { dc_breakout: 'dc-breakout-count-1m.pine', st_consistency: 'st-direction-count-1m.pine', e9pb: 'ema9-pullback-2atr.pine', opening_position: 'opening-range-position.pine', golden: 'large-candle-retracement.pine', vwap_pullback: 'vwap-outer-pullback-1m.pine' };
 const supplementalPlots = {
+  dc_breakout: {ready:'DC_Ready',direction:'DC_Direction',up_count:'DC_Up_Count',down_count:'DC_Down_Count',
+    upper:'DC_Upper',lower:'DC_Lower',midpoint:'DC_Midpoint',position:'DC_Close_Position',up_run:'DC_Up_Run',down_run:'DC_Down_Run',
+    last_up:'DC_Last_Up',last_down:'DC_Last_Down',first_up:'DC_First_Up',first_down:'DC_First_Down',
+    opening_start:'Session_Opening',window_start:'DC_Window_Start',window_bars:'DC_Window_Bars',length:'DC_Length',window_minutes:'DC_Window_Minutes',
+    entry_signal:'Entry_Signal',execution_direction:'Direction',entry_price:'Entry_Price',long_stop:'Long_Stop',short_stop:'Short_Stop',atr:'ATR'},
+  st_consistency: {signed_count:'ST_Signed_Count',direction:'ST_Direction',price:'ST_Price',count:'ST_Consecutive_Bars',
+    streak_start:'ST_Streak_Start',opening_start:'Session_Opening',ready:'Count_Ready',
+    entry_signal:'Entry_Signal',execution_direction:'Direction',entry_price:'Entry_Price',long_stop:'Long_Stop',short_stop:'Short_Stop',atr:'ATR'},
   opening_position: {position:'Opening_Range_Position',from_open_position:'Opening_From_Open',range_position:'Opening_Centered_Position',day_open:'Day_Open',opening_high:'Opening_High',opening_low:'Opening_Low',
     width:'Opening_Range_Width',ready:'Range_Ready',direction:'Position_Direction',midpoint:'Opening_Midpoint',
     high_position:'Opening_High_Position',low_position:'Opening_Low_Position',opening_start:'Opening_Start',
@@ -38,7 +46,7 @@ function getDefinition(id) {
   const plots = model?.plots ?? supplementalPlots[key];
   if (!plots || !Object.hasOwn(versions, key)) throw new Error(`未登记的本地指标: ${id}`);
   return {
-    key, version: versions[key], model: model ?? (key==='opening_position'?{interval_seconds:60}:undefined), plots,
+    key, version: versions[key], model: model ?? (['opening_position','st_consistency','dc_breakout'].includes(key)?{interval_seconds:60}:undefined), plots,
     source: fs.readFileSync(path.join(__dirname, '..', 'indicators', sourceFiles[key] ?? `pinets/${key}.pine`), 'utf8'),
   };
 }
@@ -117,12 +125,18 @@ function plotValue(plot, { value, options }) {
 
 function createCalculator(definition, { version, source = definition.source, inputs = {} }) {
   const { PineTS, Indicator } = loadRuntime(version);
-  const indicator = new Indicator(source, inputs);
+  // PineTS hoists security calls out of conditional branches. Without a real
+  // daily reference, explicitly compile those two references as unavailable;
+  // never create a fake daily candle just to initialize the opening range.
+  const compiledSource=definition.key==='attack'&&inputs.useDailyRange===false
+    ?source.replace(/request\.security\(\s*syminfo\.tickerid,\s*"D",\s*(?:high|low)\[1\],\s*lookahead=barmerge\.lookahead_on\)/g,'float(na)'):source;
+  const indicator = new Indicator(compiledSource, inputs);
   function readOutput({ plots }, bars, tail, revised = false) {
     const selected = tail ? bars.slice(-tail) : bars;
     const periods = new Map(selected.map(({ time }) => [time * 1000, { $time: time }]));
-    for (const plot of Object.values(definition.plots)) {
+    for (const [field,plot] of Object.entries(definition.plots)) {
       const values = plots[plot]?.data;
+      if(field.startsWith('quote_')&&!values)continue; // old archived Pine remains replayable, never quote-eligible
       if (!values || (!revised && values.length !== bars.length)) throw new Error(`PineTS 输出不完整: ${plot}`);
       if (revised) {
         let remaining = periods.size;
@@ -146,7 +160,7 @@ function createCalculator(definition, { version, source = definition.source, inp
     return [...periods.values()].map(row => outputFromPeriod(definition, row));
   }
   async function open(dataset) {
-    if (definition.key === 'attack' && !dataset.daily?.length) throw new Error('5M 进攻区域需要日线');
+    if (definition.key === 'attack' && inputs.useDailyRange !== false && !dataset.daily?.length) throw new Error('5M 进攻区域需要日线');
     const { symbol, bars } = dataset;
     const intervalSeconds = definition.model?.interval_seconds ?? 300;
     const provider = createDatasetProvider(dataset, intervalSeconds);

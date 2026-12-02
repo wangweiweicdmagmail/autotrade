@@ -112,6 +112,7 @@ class IBKRGateway:
         self.enabled = enabled
         self.on_entry_stage = None
         self.on_order_audit = None
+        self.on_stop_update = None
         self.ib = None          # ib_async.IB，connect 后可用
         self._connected = False
         self.connected_at = 0.0
@@ -169,6 +170,9 @@ class IBKRGateway:
         self.ib = IB()
         self.ib.errorEvent += self._on_error
         self.ib.disconnectedEvent += self._on_disconnect
+        if self.on_stop_update is not None:
+            self.ib.openOrderEvent += self.on_stop_update
+            self.ib.orderStatusEvent += self.on_stop_update
         if self.on_order_audit is not None:
             for event, action in (
                 (self.ib.newOrderEvent, "submitted"),
@@ -199,6 +203,10 @@ class IBKRGateway:
 
     async def disconnect(self) -> None:
         self.auto_reconnect = False
+        feed = getattr(self, '_daily_realized_feed', None)
+        if feed is not None:
+            feed.close()
+            self._daily_realized_feed = None
         if self._reconnect_task and not self._reconnect_task.done():
             self._reconnect_task.cancel()
             self._reconnect_task = None
@@ -1766,26 +1774,96 @@ class IBKRGateway:
         cur = await self.net_liquidation()
         prev = await self.prev_day_equity()
         if cur is None or prev is None:
-            logger.warning("日盈亏未知（净值/前一日权益取不到），日亏损熔断本次跳过")
+            logger.warning("日盈亏展示未知（净值/前一日权益取不到）")
             return None
         return round(cur - prev, 2)
 
     async def realized_pnl(self) -> Optional[float]:
-        """
-        今日已实现盈亏（RealizedPnL，All 汇总，USD 口径）。
-        这是日亏损熔断的正确基准：只算今天真正平仓的盈亏，不含隔夜持仓浮动。
+        """Fresh reqPnL realized P&L, strictly scoped to verified USD FA members.
+
+        AccountSummary's default tags do not provide this stream. Never use All
+        or an equity delta as a substitute for the group's realized result.
         """
         if not self._connected:
             return None
+        ib = self.ib
         try:
-            summary = await asyncio.wait_for(
-                self.ib.accountSummaryAsync(""), timeout=10)
-            for item in summary:
-                if (item.tag == "RealizedPnL"
-                        and item.currency == "USD"
-                        and item.account == "All"):
-                    return float(item.value)
-            return None
+            accounts = (set(await self.fa_accounts(confirmed_only=True)) if self.fa_group
+                        else {self.account_id} if self.account_id else set())
+            if not accounts or not self._connected or self.ib is not ib:
+                return None
+            summary = await asyncio.wait_for(ib.accountSummaryAsync(""), timeout=10)
+            usd = {item.account for item in summary if item.tag == 'NetLiquidation' and item.currency == 'USD'}
+            if not accounts <= usd:
+                logger.warning("日亏损检查：FA成员基础币种USD尚未确认")
+                return None
+            from execution.daily_realized import DailyRealizedPnL
+            feed = getattr(self, '_daily_realized_feed', None)
+            if feed is None or feed.ib is not ib:
+                if feed is not None:
+                    feed.close()
+                feed = self._daily_realized_feed = DailyRealizedPnL(ib)
+            value = await feed.read(accounts)
+            return value if self._connected and self.ib is ib else None
         except Exception as e:
-            logger.warning("已实现盈亏查询失败: %s", e)
+            logger.warning("FA组已实现盈亏查询失败: %s", e)
             return None
+
+    async def record_cleanup_snapshot(self):
+        """Fresh, read-only proof for an explicitly requested local record repair."""
+        if not self.enabled or not self._connected:
+            raise ValueError('TWS未在线，不能核实无仓记录')
+        from domain.contracts import finite_number
+        from ib_async import ExecutionFilter
+        ib = self.ib
+        accounts = (set(await self.fa_accounts(confirmed_only=True)) if self.fa_group else {self.account_id})
+        if not accounts or '' in accounts:
+            raise ValueError('FA成员未确认，不能清理')
+        async def read(request):
+            return await asyncio.wait_for(request, 10)
+        first_positions = await read(ib.reqPositionsAsync())
+        first_orders = await read(ib.reqAllOpenOrdersAsync())
+        fills = await read(ib.reqExecutionsAsync(ExecutionFilter()))
+        completed = await read(ib.reqCompletedOrdersAsync(apiOnly=False))
+        positions = await read(ib.reqPositionsAsync())
+        orders = await read(ib.reqAllOpenOrdersAsync())
+        end_accounts = set(await self.fa_accounts(confirmed_only=True)) if self.fa_group else {self.account_id}
+        if not self._connected or self.ib is not ib or end_accounts != accounts:
+            raise ValueError('读取期间连接或FA成员变化，未清理任何记录')
+        def position_rows(source):
+            return sorted([{'symbol': p.contract.symbol.upper(), 'account': p.account,
+                            'con_id': p.contract.conId, 'qty': float(p.position)}
+                           for p in source if p.account in accounts], key=lambda p: (p['account'],p['con_id']))
+        def order_rows(source):
+            return sorted([{'symbol': t.contract.symbol.upper(), 'order_id': t.order.orderId,
+                            'perm_id': t.order.permId, 'qty': float(t.order.totalQuantity),
+                            'filled': float(t.orderStatus.filled), 'status': t.orderStatus.status}
+                           for t in source if not t.isDone() and (t.order.account in accounts
+                           or t.order.account == self.account_id or t.order.faGroup == self.fa_group)],
+                          key=lambda o: (o['symbol'],o['perm_id'],o['order_id']))
+        p1, p2 = position_rows(first_positions), position_rows(positions)
+        o1, o2 = order_rows(first_orders), order_rows(orders)
+        symbols = {r['symbol'] for r in p1+p2+o1+o2}
+        unstable = [s for s in symbols if ([r for r in p1 if r['symbol']==s] != [r for r in p2 if r['symbol']==s]
+                    or [r for r in o1 if r['symbol']==s] != [r for r in o2 if r['symbol']==s])]
+        fill_rows = []
+        seen = set()
+        for fill in fills:
+            e = fill.execution
+            if e.acctNumber not in accounts | {self.account_id} or e.execId in seen:
+                continue
+            qty, price = finite_number(float(e.shares)), finite_number(e.price)
+            if qty is None or price is None or qty <= 0 or price <= 0 or e.side not in ('BOT','SLD'):
+                raise ValueError('券商成交回报数值无效，不能清理')
+            seen.add(e.execId)
+            fill_rows.append({'symbol': fill.contract.symbol.upper(), 'account': e.acctNumber,
+                'exec_id': e.execId, 'order_id': e.orderId, 'perm_id': e.permId, 'ref': e.orderRef,
+                'side': e.side, 'qty': qty, 'price': price, 'at': e.time.timestamp()})
+        completed_rows = [{'symbol': t.contract.symbol.upper(), 'account': t.order.account,
+            'fa_group': t.order.faGroup, 'ref': t.order.orderRef, 'perm_id': t.order.permId,
+            'status': t.orderStatus.status, 'filled_quantity': finite_number(getattr(t.order,'filledQuantity',None))}
+            for t in completed if t.order.account in accounts | {self.account_id}]
+        return {'version': 1, 'source': 'ibkr_record_cleanup_v1', 'checked_at': time.time(),
+                'accounts': sorted(accounts), 'master_account': self.account_id, 'fa_group': self.fa_group,
+                'positions': p2, 'orders': o2, 'fills': fill_rows, 'completed': completed_rows,
+                'unstable_symbols': unstable}

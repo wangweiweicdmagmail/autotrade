@@ -244,6 +244,7 @@ async def scheduler(stop_event: asyncio.Event) -> None:
         max_order_qty=config.RISK_MAX_ORDER_QTY,
         max_open_positions=config.RISK_MAX_OPEN_POSITIONS,
         daily_loss_limit_usd=config.RISK_DAILY_LOSS_LIMIT_USD,
+        daily_loss_halt_enabled=config.RISK_DAILY_LOSS_HALT_ENABLED,
     ))
 
     while not stop_event.is_set():

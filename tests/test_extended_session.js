@@ -5,7 +5,7 @@ const {calculateVwap1m:sessionVwap,candidateProtectionSnapshot:sessionProtection
 const {calculateSeries:sessionSeries,createMarketRhythm,minuteSubscriptionOptions}=require('../service/market_rhythm');
 const {createCalculator,getDefinition}=require('../service/pinets_runtime');
 const {emaFromPeriods}=require('../service/ema');
-// Extended remains an explicit historical-input compatibility option. Production defaults are regular.
+// Production defaults are extended. Regular historical inputs remain explicit and isolated.
 const calculateVwap1m=(bars,options={})=>sessionVwap(bars,{marketSession:'extended',...options});
 const candidateProtectionSnapshot=(bars,now)=>sessionProtection(bars,now,{marketSession:'extended'});
 const openingVwapSnapshot=(bars,now)=>sessionOpening(bars,now,{marketSession:'extended'});
@@ -16,9 +16,9 @@ const minutes=(n=400)=>Array.from({length:n},(_,i)=>bar(OPEN-19800+i*60,100+i*.0
 const meta={timezone:'America/New_York',minmove:1,pricescale:100,session:'extended',type:'fund'};
 const near=(a,b,tolerance=1e-6)=>assert(Math.abs(a-b)<tolerance,`${a} != ${b}`);
 
-test('both production resolutions request regular hours, while index minute requests omit session',async()=>{
+test('one production minute series requests extended hours; indices omit session and read only finite anchors',async()=>{
   for(const symbol of ['NASDAQ:QQQ','CAPITALCOM:NAS100']){
-    const charts=[],timers=[];
+    const charts=[],timers=[],anchors=[];
     class Chart{constructor(){charts.push(this);}onUpdate(){}onError(){}setMarket(symbol,options){this.symbol=symbol;this.options=options;}}
     const client={Session:{Chart},onConnected(){},onDisconnected(){},onError(){}};
     const argv=['node','daemon','--symbols',symbol,'--rhythm-cache','/unused',
@@ -29,14 +29,19 @@ test('both production resolutions request regular hours, while index minute requ
       setTimeout(fn,delay){const t={fn,delay,unref(){}};timers.push(t);return t;},setInterval(){return{unref(){}};},
       require:name=>name==='fs'?{readFileSync:()=>JSON.stringify({sessionid:'test',sessionid_sign:'test'})}:
         name==='@mathieuc/tradingview'?{}:name==='./tv_market_proxy'?{createMarketClient:async()=>client}:
-        name==='./pinets_live'?{BAR_LIMIT:601,candle:x=>x,createLocalIndicators:()=>({reset(){}})}:original(name)});
+        name==='./pinets_live'?{BAR_LIMIT:601,candle:x=>x,createLocalIndicators:()=>({reset(){}})}:
+        name==='./minute_indicators'?{createMinuteIndicators:()=>({reset(){}})}:
+        (name==='./chart_snapshot'||name==='./chart_snapshot.js')?{...original(name),createCoalescedUpdater:()=>({notify(){},cancel(){}})}:
+        name==='./history_bars'?{fetchChart:async(_client,_symbol,options)=>{anchors.push(options);return{bars:[{time:OPEN-86400},{time:OPEN}]};}}:original(name)});
     vm.runInContext(fs.readFileSync(file,'utf8').replace('main().catch','globalThis.done=main().catch'),context);
-    await context.done;timers.find(t=>t.fn.name==='subscribeMinute').fn();
-    const five=charts[0].options,minute=charts[1].options;
-    if(symbol==='NASDAQ:QQQ'){assert.equal(five.session,'regular');assert.equal(minute.session,'regular');assert.equal(minute.range,4000);}
-    else{assert.equal(five.session,undefined);assert(!Object.hasOwn(minute,'session'));}
+    await context.done;
+    assert.equal(charts.length,1);
+    const minute=charts[0].options;
+    assert.equal(minute.timeframe,'1');assert.equal(minute.range,4000);
+    if(symbol==='NASDAQ:QQQ'){assert.equal(minute.session,'extended');assert.equal(anchors.length,0);}
+    else{assert.equal(minute.session,undefined);assert.equal(anchors.length,1);assert.equal(anchors[0].timeframe,'D');}
   }
-  assert.equal(minuteSubscriptionOptions(false).session,'regular');
+  assert.equal(minuteSubscriptionOptions(false).session,'extended');
 });
 
 test('EMA7, standard session VWAP bands, position and seven-minute speed agree with the Pine original across the open',async()=>{
@@ -134,4 +139,23 @@ test('read-only historical replay is explicit and leaves ordinary chart requests
   assert.equal(requested[replay?'replay':'to'],600);
   assert.equal(requested[replay?'to':'replay'],undefined);
  }
+});
+
+test('the production default uses real premarket values without resetting EMA, VWAP or ST at 09:30',()=>{
+ const bars=minutes(350),now=OPEN+1200;
+ assert.deepEqual(sessionVwap(bars),calculateVwap1m(bars));
+ assert.deepEqual(sessionSeries('NASDAQ:QQQ',bars,now),calculateSeries('NASDAQ:QQQ',bars,now));
+ assert.deepEqual(sessionProtection(bars,now),candidateProtectionSnapshot(bars,now));
+ assert.equal(require('../service/history_bars').symbolSession('NASDAQ:QQQ'),'extended');
+});
+
+test('the ST rank observer is preheated, but its first RTH count is one and the range still excludes premarket',async()=>{
+ const bars=minutes(350),metadata=meta;
+ const st=await createCalculator(getDefinition('st_consistency'),{version:require('../package.json').dependencies.pinets})({symbol:'NASDAQ:QQQ',metadata,bars});
+ assert(st.slice(0,330).every(r=>r.ready===0));
+ assert.equal(st[330].ready,1);assert.equal(st[330].count,1);assert.equal(st[330].opening_start,OPEN);
+ const range=await createCalculator(getDefinition('opening_position'),{version:require('../package.json').dependencies.pinets})({symbol:'NASDAQ:QQQ',metadata,bars});
+ assert.equal(range[343].ready,0);assert.equal(range[344].ready,1);
+ near(range[344].opening_high,Math.max(...bars.slice(330,345).map(b=>b.high)));
+ near(range[344].opening_low,Math.min(...bars.slice(330,345).map(b=>b.low)));
 });

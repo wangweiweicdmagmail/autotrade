@@ -37,3 +37,8 @@ plot(direction == 1 and validLong ? longStop : na, "多头保护线", color=colo
 plot(direction == -1 and validShort ? shortStop : na, "空头保护线", color=color.red, style=plot.style_linebr)
 plotshape(longSignal, "多头触线", shape.triangleup, location.belowbar, color.green, size=size.tiny)
 plotshape(shortSignal, "空头触线", shape.triangledown, location.abovebar, color.red, size=size.tiny)
+
+// Minute-clocked indicator plan; Quote touch is evaluated by the execution adapter.
+plot(entryPrice, "Quote_Touch_Price", display=display.data_window, offset=0)
+plot(direction == 1 and validLong ? 1 : 0, "Quote_Long_Ready", display=display.data_window, offset=0)
+plot(direction == -1 and validShort ? 1 : 0, "Quote_Short_Ready", display=display.data_window, offset=0)

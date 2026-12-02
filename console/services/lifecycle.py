@@ -238,6 +238,8 @@ class LifecycleService:
         )
 
     async def on_shutdown(self) -> None:
+        await self.context.order_mgr.stop_guard.shutdown()
+        await self.context.strategy_runtime.stop_price_events()
         for t in (
             self.context.snapshot._broadcast_task,
             self.context.monitoring._eod_task,

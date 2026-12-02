@@ -96,7 +96,7 @@ function createLocalIndicators({ onError = () => {}, onReady = () => {}, onResul
       state.busy = true;
       state.nextAt = now + REFRESH_MS;
       slot.job = candidate;
-      const missing = indicatorKeys ? indicatorKeys.some(key => !state.history[key]) : intervalSeconds === 60 ? !state.history.vwap_pullback || !state.history.opening_position :
+      const missing = indicatorKeys ? indicatorKeys.some(key => !state.history[key]) : intervalSeconds === 60 ? !state.history.vwap_pullback || !state.history.opening_position || !state.history.st_consistency || !state.history.dc_breakout :
         !state.history.e9 || !state.history.trend || (candidate.dataset.daily.length > 0 && !state.history.attack);
       candidate.history = state.historyKey !== candidate.historyKey || missing;
       const previous = state.completed;
@@ -152,7 +152,8 @@ function createLocalIndicators({ onError = () => {}, onReady = () => {}, onResul
       for (const [key, rows] of Object.entries(outputs)) {
         state.confirmed[key] = rows.slice(1);state.confirmedHistoryKeys[key]=job.historyKey;
       }
-      onResult(symbol, { receivedAt: job.observedAt, completedAt: Date.now(), outputs });
+      onResult(symbol, { receivedAt: job.observedAt, completedAt: Date.now(), outputs,
+        raw: job.raw, dataset: job.dataset, historyKey: job.historyKey,revision:job.revision });
     }
     if (Object.keys(errors).length && !pending.has(symbol) && state.latest.revision === job.revision) {
       state.nextAt = Date.now() + 5000;
