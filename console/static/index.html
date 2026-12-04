@@ -7,9 +7,9 @@
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="https://unpkg.com/element-plus@2.9.1/dist/index.css" />
   <link rel="stylesheet" href="https://unpkg.com/element-plus@2.9.1/theme-chalk/dark/css-vars.css" />
-  <link rel="stylesheet" href="/static/style.css?v=entry-check-risk-v1" />
+  <link rel="stylesheet" href="/static/style.css?v=ema9-touch-alert-v1" />
   <link rel="stylesheet" href="/static/vwap-distribution.css?v=vwap-display-grace" />
-  <link rel="stylesheet" href="/static/market-rhythm.css?v=ranking-gap-cohort-v1" />
+  <link rel="stylesheet" href="/static/market-rhythm.css?v=symbol-close-v1" />
   <link rel="stylesheet" href="/static/research-review.css?v=1" />
 </head>
 <body>
@@ -250,7 +250,7 @@
             </div>
           </section>
 
-          <!-- 趋势开仓提供市价／VWAP限价；其他手动入口保留兼容代码并隐藏。 -->
+          <!-- 手动开仓提供市价、VWAP限价和EMA9限价；其他入口保留兼容并隐藏。 -->
           <el-tabs v-model="slots[i].limitType" class="tile-tabs" stretch>
             <el-tab-pane v-if="false" label="市价单" name="market"></el-tab-pane>
             <el-tab-pane label="手动开仓" name="rhythm_market"></el-tab-pane>
@@ -284,7 +284,7 @@
             <small v-if="status.manual_entry_direction_version !== 1">重启控制台后可自选方向</small>
           </div>
           <div v-if="slot.limitType === 'rhythm_market'" class="market-direction-control">
-            <el-radio-group :model-value="slot.orderType" :disabled="placing" @change="setCandidateOrderType(i,$event)"><el-radio-button value="MKT">市价单</el-radio-button><el-radio-button value="LMT">限价单</el-radio-button></el-radio-group>
+            <el-radio-group :model-value="slot.orderType" :disabled="placing" @change="setCandidateOrderType(i,$event)"><el-radio-button value="MKT">市价单</el-radio-button><el-radio-button value="LMT">VWAP限价单</el-radio-button><el-radio-button value="EMA9_LMT" :disabled="!status.manual_entry_types?.includes('ema9_limit')">EMA9限价单</el-radio-button></el-radio-group>
             <el-select v-if="slot.orderType==='LMT'" v-model="slots[i].limitLevel" :disabled="placing" style="width:180px" aria-label="VWAP回踩限价">
               <el-option label="VWAP 中线" value="vwap"></el-option>
               <el-option v-if="slot.side==='long'" label="多头上轨 +1σ" value="upper"></el-option>
@@ -292,18 +292,20 @@
             </el-select>
           </div>
           <div class="manual-risk-control"><label>本次风险 $<el-input-number :model-value="slot.requestedRiskUsd" @change="setManualRisk(i,$event)" :min="1" :max="status.risk_per_trade_usd || 800" :precision="2" :step="10" :disabled="placing" controls-position="right" aria-label="手动本次风险金额"></el-input-number></label><small>默认 ${{ status.risk_per_trade_usd || 800 }} · 按金额计算股数</small></div>
-          <div class="market-direction-control"><label>初始止损 <el-select v-model="slots[i].stopMode" :disabled="placing" style="width:230px"><el-option label="1分钟 VWAP 1σ（默认）" value="vwap_sigma" :disabled="!status.manual_stop_modes?.includes('vwap_sigma')"></el-option><el-option label="5分钟 2×ATR（至少K线外）" value="atr_2" :disabled="!status.manual_stop_modes?.includes('atr_2')"></el-option></el-select></label></div>
+          <div v-if="slot.orderType==='EMA9_LMT'" class="market-direction-control"><span>初始止损 · 五分钟 1×ATR（14）</span><small>以EMA9限价向亏损方向偏移，按本次风险计算股数</small></div>
+          <div v-else class="market-direction-control"><label>初始止损 <el-select v-model="slots[i].stopMode" :disabled="placing" style="width:230px"><el-option label="1分钟 VWAP 1σ（默认）" value="vwap_sigma" :disabled="!status.manual_stop_modes?.includes('vwap_sigma')"></el-option><el-option label="5分钟 2×ATR（至少K线外）" value="atr_2" :disabled="!status.manual_stop_modes?.includes('atr_2')"></el-option></el-select></label></div>
           <section v-if="slot.limitType === 'rhythm_market'" class="candidate-order-settings" aria-label="候选预订单设置">
             <small>盈利达到1R自动保本；定时保本和跟踪止盈在“候选与订单”顶部设置。</small>
           </section>
 
           <!-- 市价已在Quote区显示；限价保留固定委托价，止损在报价区集中显示。 -->
-          <div v-if="!['market','rhythm_market'].includes(slot.limitType) || slot.orderType === 'LMT'" class="tile-quote">
+          <div v-if="!['market','rhythm_market'].includes(slot.limitType) || ['LMT','EMA9_LMT'].includes(slot.orderType)" class="tile-quote">
             <div class="quote-row">
-              <span class="indic-label">{{ slots[i].limitType === 'ema' ? 'EMA快线 限价' : (slots[i].limitType === 'rhythm_market' && slot.orderType==='LMT' ? 'VWAP 回踩限价' : slots[i].limitType === 'channel' ? '通道边沿 限价' : (slots[i].limitType === 'retest' ? '回踩 限价' : (['market','rhythm_market'].includes(slots[i].limitType) ? '市价（约）' : '中点 限价'))) }}</span>
+              <span class="indic-label">{{ slot.orderType==='EMA9_LMT' ? '5分钟 EMA9 限价' : slots[i].limitType === 'ema' ? 'EMA快线 限价' : (slots[i].limitType === 'rhythm_market' && slot.orderType==='LMT' ? 'VWAP 回踩限价' : slots[i].limitType === 'channel' ? '通道边沿 限价' : (slots[i].limitType === 'retest' ? '回踩 限价' : (['market','rhythm_market'].includes(slots[i].limitType) ? '市价（约）' : '中点 限价'))) }}</span>
               <b class="accent quote-val">{{ slot.limitPx ?? '—' }}</b>
             </div>
           </div>
+          <small v-if="slot.orderType==='EMA9_LMT'">五分钟EMA9参考价每分钟更新；提交后限价固定。</small>
 
           <!-- 计算结果：股数 / 仓位占比 / 实际风险（金额不再显示，占比即资金口径） -->
           <div class="tile-calc">
@@ -322,7 +324,7 @@
           </section>
           <!-- Downstream policy rechecks these conditions before broker submission. -->
           <el-button :type="slot.side === 'long' ? 'success' : (slot.side === 'short' ? 'danger' : 'info')" class="tile-btn" :disabled="!slot.ready || !slot.qty || placing || manualEntryChecks(slot).some(c => !c.ok)" @click="placeOrder(slot)">
-            {{ slot.minuteMarket && !slot.stSide ? '等待 1 分钟 ST' : (slot.side === 'long' ? '买入' : (slot.side === 'short' ? '卖出' : '震荡')) + ' ' + slot.qty + ' 股 · ' + (slots[i].limitType==='rhythm_market' ? (slot.orderType==='LMT'?'限价单':'市价单') : typeLabel(slots[i].limitType)) }}
+            {{ slot.minuteMarket && !slot.stSide ? '等待 1 分钟 ST' : (slot.side === 'long' ? '买入' : (slot.side === 'short' ? '卖出' : '震荡')) + ' ' + slot.qty + ' 股 · ' + (slots[i].limitType==='rhythm_market' ? (slot.orderType==='EMA9_LMT'?'EMA9限价单':slot.orderType==='LMT'?'限价单':'市价单') : typeLabel(slots[i].limitType)) }}
           </el-button>
         </div>
       </section>
@@ -441,7 +443,7 @@
               <research-review-panel :active="bottomTab === 'review'"></research-review-panel>
             </el-tab-pane>
             <el-tab-pane class="workspace-pane pane-rhythm" v-if="workspaceGroup === 'execution'" label="候选与订单" name="rhythm" lazy>
-              <market-rhythm ref="rhythmPanel" :active="bottomTab === 'rhythm'" :opening-entry-enabled="status.opening_15m_entry_enabled===true" :market="market" :td-snapshot="confirmedTd" :direction-snapshot="confirmedVwap" :now="now" :lots="lots" :positions-ready="lotsReady" :trader="traderName" :tv-sync-status="tvGridStatus+' · '+tvMarkerStatus" :ranking-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" :data-admission-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" @select="selectRhythmStock" @manage="manageRhythmPosition" @grid="syncRhythmGrid" @open="openRhythmTrade" @frame="rhythmFrame=$event">
+              <market-rhythm ref="rhythmPanel" :active="bottomTab === 'rhythm'" :opening-entry-enabled="status.opening_15m_entry_enabled===true" :market="market" :td-snapshot="confirmedTd" :direction-snapshot="confirmedVwap" :now="now" :lots="lots" :positions-ready="lotsReady" :trader="traderName" :tv-sync-status="tvGridStatus+' · '+tvMarkerStatus" :ranking-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" :data-admission-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" @select="selectRhythmStock" @manage="manageRhythmPosition" @grid="syncRhythmGrid" @open="openRhythmTrade" @frame="rhythmFrame=$event" @ema9-watch="setEma9TouchWatch">
               <template #protection-controls>
                 <div class="candidate-protection-toolbar" aria-label="持仓退出与保护设置">
                   <div class="intelligent-exit-control">
@@ -537,6 +539,7 @@
                         <el-button v-if="row.state === 'ACTIVE'" size="small" type="success" plain :disabled="demoMode || row.breakeven_reached" class="order-breakeven-action" @click="breakevenLot(row)">保本</el-button>
                         <el-button v-if="row.state === 'ACTIVE'" size="small" type="danger" plain :disabled="demoMode" class="order-close-action" @click="closeLot(row)">平仓</el-button>
                         <el-button v-if="row.state === 'ACTIVE'" size="small" type="danger" plain :disabled="demoMode || row.filled_qty <= 1" class="order-half-action" @click="closeHalf(row)">平仓一半</el-button>
+                        <el-button v-if="['ACTIVE','PENDING','CLOSING'].includes(row.state) && symbolCloseLots(row.symbol).length > 1" size="small" type="danger" :disabled="demoMode || status.symbol_close_version !== 1" :loading="symbolClosing(row.symbol)" class="order-symbol-close-action" :title="status.symbol_close_version === 1 ? '撤销该股未成交入场，平掉全部本工具批次余仓' : '重启控制台启用该股全平'" @click="closePosition(row.symbol)">该股全平</el-button>
                         <el-button v-if="row.state === 'PENDING' || (status.dry_run && row.state === 'ACTIVE')" size="small" type="warning" plain :disabled="demoMode" class="order-cancel-action" @click="cancelLot(row)">撤单</el-button>
                         <span v-if="!['ACTIVE', 'PENDING'].includes(row.state)" class="muted">{{ row.state === 'CLOSING' ? '等待退出回报' : '已结束' }}</span>
                       </div>
@@ -1788,8 +1791,12 @@
     <footer class="opening-feed" :class="{ 'is-collapsed': openingFeedCollapsed }" aria-label="入场信号消息流">
       <div class="opening-feed-head">
         <strong>入场信号</strong>
-        <span class="muted" v-if="entrySignalGroups.length">突破 {{ openingBreakouts.length }} · gold signal {{ goldenFeedRows.length }} · 美东 K 线开盘时间</span>
-        <span class="muted" v-else>{{ openingBreakoutCoverage?.pending.length ? '等待行情和指标补齐' : '暂无信号' }}</span>
+        <div class="entry-signal-filter" role="group" aria-label="入场信号类型">
+          <button v-for="option in [{value:'all',label:'全部'},{value:'golden',label:'gold signal'},{value:'ema9',label:'EMA9回踩'},{value:'opening',label:'区间突破'}]" :key="option.value" type="button" :aria-pressed="entrySignalFilter===option.value" :class="{selected:entrySignalFilter===option.value}" @click="entrySignalFilter=option.value">{{ option.label }}</button>
+        </div>
+        <span class="muted" v-if="entrySignalGroups.length">突破 {{ openingBreakouts.length }} · gold signal {{ goldenFeedRows.length }} · EMA9 {{ ema9TouchRows.length }} · 美东 K 线开盘时间</span>
+        <span class="muted" :title="ema9WatchStatus+' · '+tvTouchStatus">EMA9监测 {{ ema9WatchSymbols.length }}只 · {{ tvTouchStatus }}</span>
+        <span class="muted" v-if="!entrySignalGroups.length">{{ openingBreakoutCoverage?.pending.length ? '等待行情和指标补齐' : '暂无信号' }}</span>
         <span v-if="openingFeedCollapsed && entrySignalGroups.length" class="muted">最新 {{ hmET(Math.max(...entrySignalGroups.map(group => group.time))) }}</span>
         <el-button link size="small" v-if="entrySignalGroups.length && !openingFeedCollapsed" @click="scrollOpeningFeedToLatest">回到最新</el-button>
         <el-button link size="small" :aria-expanded="!openingFeedCollapsed" aria-controls="entry-signal-stream" :aria-label="openingFeedCollapsed ? '展开入场信号' : '收起入场信号'" @click="toggleOpeningFeed">{{ openingFeedCollapsed ? '展开 ▴' : '收起 ▾' }}</el-button>
@@ -1818,7 +1825,7 @@
                            :disabled="openingBreakoutEntryDisabled(row)"
                            @click="placeOpeningBreakout(row)">{{ openingBreakoutActionLabel(row) }}</el-button>
               </article>
-              <article v-else class="opening-feed-card golden-signal-card" :class="row.side">
+              <article v-else-if="kind === 'golden'" class="opening-feed-card golden-signal-card" :class="row.side">
                 <div class="opening-feed-symbol">
                   <el-button link type="primary" @click="pickScreen(row)">{{ row.ticker }}</el-button>
                   <strong :class="row.side === 'long' ? 'pnl-pos' : 'pnl-neg'">{{ row.side === 'long' ? '做多' : '做空' }}</strong>
@@ -1830,6 +1837,14 @@
                            :disabled="goldenEntryDisabled(row)" @click="placeGoldenEntry(row)">
                   {{ goldenSubmitted[row.id] ? '已提交' : now >= row.time + 300 ? '已过期' : '手动开仓' }}
                 </el-button>
+              </article>
+              <article v-else-if="kind === 'ema9'" class="opening-feed-card ema9-touch-card" :class="row.side">
+                <div class="opening-feed-symbol"><el-button link type="primary" @click="pickScreen(row)">{{ row.ticker }}</el-button><strong>已触线</strong></div>
+                <span class="signal-kind">EMA9回踩</span>
+                <span>五分钟实时EMA9 {{ fmt2(row.ema9) }}</span>
+                <span>触线观察价 {{ fmt2(row.price) }}</span>
+                <span class="muted">{{ hmET(row.observed_at) }} · {{ now >= row.time + 300 ? '已结束' : '本根五分钟有效' }}</span>
+                <el-button size="small" type="primary" :disabled="placing || now >= row.time + 300 || demoMode" @click="openEma9TouchEntry(row)">{{ now >= row.time + 300 ? '已过期' : 'EMA9限价单' }}</el-button>
               </article>
             </template>
           </div>
@@ -1933,8 +1948,8 @@
   <script src="https://unpkg.com/element-plus@2.9.1/dist/index.full.min.js"></script>
   <script src="/static/range-distribution.js?v=13"></script>
   <script src="/static/vwap-distribution.js?v=vwap-display-grace"></script>
-<script src="/static/market-rhythm.js?v=manual-user-direction-v1"></script>
+<script src="/static/market-rhythm.js?v=ema9-touch-alert-v1"></script>
   <script src="/static/research-review.js?v=ranking-recovery-v1"></script>
-  <script src="/static/app.js?v=manual-sigma-default-v1"></script>
+  <script src="/static/app.js?v=symbol-close-v1"></script>
 </body>
 </html>

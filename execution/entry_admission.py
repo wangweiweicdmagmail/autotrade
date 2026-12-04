@@ -137,6 +137,7 @@ def candidate_snapshot(frame, now, market=None, *, ranking='trend', view='mixed'
             'model':scoring.get('model'),'version':scoring.get('version'),'weights':scoring.get('weights'),'ranking_view':view,
             **{key:ranked.get(key) for key in ('opening_position','range_position','from_open_position','day_open','opening_high','opening_low','opening_width','opening_start','range_confirmed_at','opening_midpoint','source','score','score_parts','z','price_source','direction_price','direction_vwap','position_score','vwap_progress_score',
                 'vwap_progress_sigma','vwap_aligned_progress_sigma','vwap_open','vwap_open_bar_time',
+                'reference_kind','reference_status','reference_high','reference_low','reference_midpoint','reference_width','reference_start','reference_end','reference_bars',
                 'classification_rate','classification_correct','classification_samples','classification_start_bar','classification_end_bar',
                 'ema5_5m','ema5_bar_time','ema5_known_at','classification_evidence')}}
         rows.append({'symbol':symbol,'rank':ranked['rank'],'ranking_mode':'trend','ranking_view':view,'ranking_direction':rank_direction,'direction':direction,'side':side,

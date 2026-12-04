@@ -164,6 +164,7 @@
 .rhythm-orders .order-batch-table .order-breakeven-action { grid-column:1; grid-row:1; }
 .rhythm-orders .order-batch-table .order-close-action { grid-column:2; grid-row:1; }
 .rhythm-orders .order-batch-table .order-half-action { grid-column:1 / -1; grid-row:2; }
+.rhythm-orders .order-batch-table .order-symbol-close-action { grid-column:1 / -1; grid-row:3; }
 .rhythm-orders .order-batch-table .order-cancel-action { grid-column:1 / -1; }
 .rhythm-orders .order-batch-table .order-primary-actions>.muted { grid-column:1 / -1; }
 @container candidate-orders (max-width:703px) {
@@ -188,8 +189,10 @@
   .order-batch-table .lot-closed-start { border-top:12px solid var(--bg); }
 }
 
-.rhythm-sort-switch { display:flex; flex:none; gap:4px; padding:2px 5px 5px; }
+.rhythm-sort-switch { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); flex:none; gap:4px; padding:2px 5px 5px; }
 .rhythm-sort-switch button { flex:1; min-width:0; border:1px solid var(--panel-border); border-radius:4px; padding:4px 2px; font-size:12px; color:var(--muted); background:transparent; cursor:pointer; white-space:nowrap; }
+.rhythm-sort-switch button:last-child:nth-child(odd) { grid-column:1 / -1; }
+.rhythm-sort-switch button:disabled { opacity:.45; cursor:default; }
 .rhythm-sort-switch button.selected { border-color:var(--rhythm-blue); color:#9ac5ff; background:#273e5e; }
 
 .intelligent-breakeven-rule { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
@@ -201,3 +204,8 @@
 .rhythm-rank-dc .rhythm-rank-name>small { grid-column:1 / -1; font-size:11px; }
 
 .rhythm-exclusion-status { color: #e8b56a; background: rgba(232,181,106,.07); white-space: normal; line-height: 1.5; overflow-wrap: anywhere; }
+.rhythm-data-notes { flex:none; margin:0 4px 4px; border-top:1px solid var(--panel-border); font-size:11px; }
+.rhythm-data-notes>summary { padding:5px 3px; cursor:pointer; color:var(--muted); list-style-position:inside; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.rhythm-data-notes>summary:hover,.rhythm-data-notes>summary:focus-visible { color:var(--rhythm-gold); }
+.rhythm-data-notes>summary:focus-visible { outline:1px solid var(--rhythm-blue); outline-offset:-1px; border-radius:3px; }
+.rhythm-data-notes-body { max-height:120px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }

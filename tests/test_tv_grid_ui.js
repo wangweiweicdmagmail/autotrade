@@ -12,6 +12,97 @@ function setup(){let options;const document={visibilityState:'visible',documentE
 }
 const symbols=['NASDAQ:S9','NASDAQ:S7','NASDAQ:S5','NASDAQ:S3','NASDAQ:S10','NASDAQ:S8','NASDAQ:S6','NASDAQ:S4'];
 const success={ok:true,panes:Array.from({length:8},()=>({ok:true}))};
+const {MarketRhythm,rhythmDisplaySlots}=require('../console/static/market-rhythm');
+const OPEN=Date.parse('2026-12-02T14:30:00Z')/1000;
+const pool=Array.from({length:10},(_,i)=>'NASDAQ:S'+i);
+function fiveFrame(names=pool,asOf=OPEN+1200){
+ const rows=names.map((symbol,i)=>({symbol,rank:i+1,direction_sign:1}));
+ return {status:'ready',day:'2026-12-02',as_of:asOf,ranking_cycle:{publication_seconds:300,active_sortings:['premarket_position','opening_boundary','dc_breakout','ema_vwap']},
+  ranking_snapshot:{version:1,id:'batch-'+asOf,as_of:asOf,day:'2026-12-02'},
+  coverage:{total:10,aligned:10,missing:[]},ranks:rows,rankings:{mixed:rows,long:rows,short:[]}};
+}
+function selectionPanel(status='ready'){
+ const frame=fiveFrame();frame.status=status;frame.cache_display={display_only:status==='cached'};
+ const alternate=[...frame.ranks].reverse().map((r,i)=>({...r,rank:i+1}));
+ frame.sortings={premarket_position:{scoring:{model:'premarket_midpoint_position_1m_v1',version:1,
+  window_start:'04:00',window_end:'09:30',source:'pinets:premarket_position',excluded:[],pending:[]},
+  ranks:alternate,rankings:{mixed:alternate,long:alternate,short:[]},rank_positions:{mixed:{},long:{},short:{}}}};
+ const events=[];
+ const panel={...MarketRhythm.data(),frame,active:true,positionsReady:true,positions:[],
+  $nextTick:async()=>{},$emit:(name,detail)=>events.push({name,detail}),
+  reconcileDisplay(){this.displayState=rhythmDisplaySlots(this.displayState,this.frame,[],this.rankingView,this.rankingSort);
+   this.tvSymbols=this.displayState.chartSlots.candidates;
+   const f=this.displayState.chartSlots.focus;this.focusSymbols=[f[0],'CAPITALCOM:NAS100','CAPITALCOM:SPX500',f[1],f[2],f[3]];},
+  publishGrid(...args){return MarketRhythm.methods.publishGrid.call(this,...args);}};
+ panel.reconcileDisplay();return {panel,events};
+}
+
+test('explicit ranking selection synchronizes TV immediately and can reassert an unchanged cached bridge target',async()=>{
+ const {panel,events}=selectionPanel();
+ await MarketRhythm.methods.selectRanking.call(panel,'premarket_position');
+ assert.equal(panel.displayState.rankingSort,'premarket_position');
+ assert.equal(events.length,1);assert.equal(events[0].name,'grid');assert.equal(events[0].detail.force,true);
+ await MarketRhythm.methods.selectRanking.call(panel,'premarket_position');
+ assert.equal(events.length,2);assert.equal(events[1].detail.force,true);
+});
+
+test('verified display-only cache remains automatic-readonly but explicit chart selection works without enabling entry',async()=>{
+ const {panel,events}=selectionPanel('cached');panel.publishGrid();assert.equal(events.length,0);
+ await MarketRhythm.methods.selectRanking.call(panel,'premarket_position');
+ assert.equal(events.length,1);assert.equal(events[0].detail.force,true);
+ assert.equal(panel.frame.status,'cached');assert.equal(panel.frame.cache_display.display_only,true);
+ panel.publishGrid();assert.equal(events.length,1);assert.equal(panel.lastGridCutoff,undefined);
+});
+
+test('rapid ranking/view selections coalesce to the last intent and suppress intermediate auto-grid watchers',async()=>{
+ const {panel,events}=selectionPanel(),ticks=[];
+ panel.$nextTick=()=>new Promise(resolve=>ticks.push(resolve));
+ const first=MarketRhythm.methods.selectRanking.call(panel,'premarket_position');panel.publishGrid();
+ const last=MarketRhythm.methods.selectRanking.call(panel,'position','long');panel.publishGrid();
+ assert.equal(events.length,0);
+ ticks[0]();await first;assert.equal(events.length,0);
+ ticks[1]();await last;
+ assert.equal(events.length,1);assert.equal(panel.displayState.rankingSort,'position');
+ assert.equal(panel.displayState.rankingView,'long');assert.equal(panel.selectionSyncPending,false);
+});
+
+test('five-minute production batches fully reorder both TV layouts at :55, not only the old ten-minute boundary',()=>{
+ const held=['NASDAQ:H1','NASDAQ:H2','NASDAQ:H3'].map(symbol=>({symbol,qty:1,side:'long'}));
+ const initial=rhythmDisplaySlots(null,fiveFrame(),held);
+ const reversed=[...pool].reverse();
+ const next=rhythmDisplaySlots(initial,fiveFrame(reversed,OPEN+1500),held);
+ assert.deepEqual(next.chartSlots.rankOrder,reversed);
+ assert.notEqual(next.bucket,initial.bucket);
+ assert.deepEqual(next.chartSlots.focus,initial.chartSlots.focus);
+ assert.deepEqual(next.chartSlots.focus,['NASDAQ:H1','NASDAQ:H2','NASDAQ:H3','NASDAQ:NVDA']);
+ assert.equal(next.chartSlots.candidates[3],'NASDAQ:QQQ');
+ assert.notDeepEqual(next.chartSlots.candidates,initial.chartSlots.candidates);
+ assert.equal(new Set([...next.chartSlots.focus,...next.chartSlots.candidates].filter(Boolean)).size,12);
+});
+
+test('late five-minute data keeps the old TV arrangement until the complete boundary arrives',()=>{
+ const initial=rhythmDisplaySlots(null,fiveFrame());
+ const reversed=[...pool].reverse(),complete=fiveFrame(reversed,OPEN+1500);
+ const pending={...complete,coverage:{total:10,aligned:9,missing:[pool[0]]}};
+ const waiting=rhythmDisplaySlots(initial,pending);
+ assert.deepEqual(waiting,initial);
+ const next=rhythmDisplaySlots(waiting,complete);
+ assert.deepEqual(next.chartSlots.rankOrder,reversed);assert.notEqual(next.bucket,initial.bucket);
+});
+
+test('each accepted five-minute cutoff forces one TV reconciliation even if all symbols stay identical',()=>{
+ const requests=[],frame=fiveFrame(),state=rhythmDisplaySlots(null,frame);
+ const panel={active:true,frame,displayState:state,rankingSort:'position',rankingView:'mixed',positionsReady:true,
+  tvSymbols:state.chartSlots.candidates,focusSymbols:['NASDAQ:S0','CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:S1','NASDAQ:S2','NASDAQ:NVDA'],
+  $emit:(name,detail)=>requests.push(detail)};
+ const publish=()=>MarketRhythm.methods.publishGrid.call(panel);
+ publish();publish();assert.deepEqual(requests.map(r=>r.force),[true,false]);
+ panel.frame=fiveFrame(pool,OPEN+1500);panel.displayState=rhythmDisplaySlots(state,panel.frame);
+ publish();publish();assert.deepEqual(requests.map(r=>r.force),[true,false,true,false]);
+ MarketRhythm.methods.publishGrid.call(panel,true);assert.equal(requests.at(-1).force,true);
+ panel.frame={...fiveFrame(pool,OPEN+1800),status:'cached'};publish();
+ assert.equal(requests.length,5);assert.equal(panel.lastGridCutoff,OPEN+1500);
+});
 
 test('a queued return to the previous arrangement wins over a slower in-flight grid change',async()=>{
  const {ui}=setup();const requests=[],finish=[];
@@ -72,19 +163,21 @@ test('ticker clicks reuse confirmed focus charts and the fixed QQQ chart without
  await ui.syncRhythmGrid({symbols:[],focusSymbols,force:true});assert.equal(calls.length,count+1);
  });
 
-test('flat positions clear both chart windows once, transient drawing failures retry with a bound',async()=>{
+test('flat positions are rechecked after a quiet interval and drawing failures do not permanently disable cleanup',async()=>{
  const {ui,markerSync}=setup();ui.syncTvEntryMarkers=markerSync;
  const calls=[];let ok=true;
  ui.requestTvBridge=async detail=>{calls.push(detail);return ok?{ok:true,marked:0}:{ok:false,reason:'绘图加载中'};};
  await ui.syncTvEntryMarkers();assert.equal(calls.length,2);assert(calls.every(c=>c.entries.length===0));
  await ui.syncTvEntryMarkers();assert.equal(calls.length,2);
+ assert(Number.isFinite(ui.tvMarkersRetryAt));
+ ui.tvMarkersRetryAt=0;await ui.syncTvEntryMarkers();assert.equal(calls.length,4);
  ui.tvEntryMarkers=[{id:'open-position'}];ok=false;await ui.syncTvEntryMarkers();
- assert.equal(calls.length,4);assert.equal(ui.tvMarkersRetries,1);
- await ui.syncTvEntryMarkers();assert.equal(calls.length,4);
+ assert.equal(calls.length,6);assert.equal(ui.tvMarkersRetries,1);
+ await ui.syncTvEntryMarkers();assert.equal(calls.length,6);
  for(let i=0;i<3;i++){ui.tvMarkersRetryAt=0;await ui.syncTvEntryMarkers();}
  assert.equal(ui.tvMarkersRetries,4);const count=calls.length;
- ui.tvMarkersRetryAt=0;await ui.syncTvEntryMarkers();assert.equal(calls.length,count);
- ok=true;await ui.syncTvEntryMarkers(true);assert.equal(ui.tvMarkersRetries,0);assert.equal(calls.length,count+2);
+ ui.tvMarkersRetryAt=0;await ui.syncTvEntryMarkers();assert.equal(calls.length,count+2);
+ ok=true;await ui.syncTvEntryMarkers(true);assert.equal(ui.tvMarkersRetries,0);assert.equal(calls.length,count+4);
 });
 
 test('a partially failed switch invalidates old success and cold chart readiness retries are bounded',async()=>{

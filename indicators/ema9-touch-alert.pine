@@ -1,0 +1,19 @@
+//@version=6
+indicator("EMA9 Touch Alert · Observation", overlay=true)
+// Current five-minute OHLC is assembled from real minute candles, including
+// the forming minute. This observer is separate from all execution models.
+ema9 = ta.ema(close, 9)
+ready = bar_index >= 8 and not na(ema9) and ema9 > 0
+touched = ready and low <= ema9 and high >= ema9
+referenceDirection = not na(ema9[1]) ? (close[1] > ema9[1] ? 1 : close[1] < ema9[1] ? -1 : 0) : 0
+plot(ema9, "EMA_9", color=color.orange)
+plot(touched ? 1 : 0, "Touch_EMA9", display=display.data_window)
+plot(referenceDirection, "Reference_Direction", display=display.data_window)
+plot(close, "Touch_Price", display=display.data_window)
+// Observation only: opening the manual order card still requires user action.
+plot(0, "Entry_Signal", display=display.data_window)
+plot(0, "Direction", display=display.data_window)
+plot(float(na), "Entry_Price", display=display.data_window)
+plot(float(na), "Long_Stop", display=display.data_window)
+plot(float(na), "Short_Stop", display=display.data_window)
+plot(float(na), "ATR", display=display.data_window)

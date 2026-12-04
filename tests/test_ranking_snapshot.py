@@ -57,6 +57,7 @@ def test_partial_batches_are_never_the_first_accepted_minute(tmp_path):
 def test_api_and_admission_share_old_snapshot_until_next_complete_minute(console_app):
     from starlette.testclient import TestClient
     reader=console_app.research._market_rhythm;reader.expected_symbols=set(UNIVERSE);reader.market_session="regular"
+    reader.adaptive_required=False  # Historical v7 fixture; production v8 is covered separately.
     put(reader.path,raw())
     displayed=TestClient(console_app.app).get('/api/market-rhythm').json()
     first_id=displayed['ranking_snapshot']['id']

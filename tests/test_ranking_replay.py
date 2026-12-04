@@ -48,9 +48,9 @@ def test_asof_inputs_use_only_closed_bars_and_keep_whole_day_in_database(tmp_pat
     assert len(cached_input(store,SYMBOL,'1m','regular',DAY)[1])==470
     assert inputs['sources'][SYMBOL]['input_digest']
     result=run(rank_at(store,DAY,'09:40',[SYMBOL],set()))
-    assert result['as_of']==at and result['scoring']['model']=='opening15_midpoint_v7'
-    assert not result['ranks'] and not result['complete']
-    assert result['scoring']['pending'][0]['reason']=='opening_range_forming'
+    assert result['as_of']==at and result['scoring']['model']=='session_range_midpoint_v8'
+    assert not result['ranks'] and result['complete']
+    assert result['scoring']['excluded'][0]['reason']=='premarket_no_bars'
     ready=run(rank_at(store,DAY,'09:50',[SYMBOL],set()))
     assert ready['complete'] and ready['ranks'][0]['opening_position']>0
     assert ready['ranks'][0]['range_confirmed_at']==OPEN+900
@@ -98,7 +98,7 @@ def test_an_old_available_minute_is_never_labeled_as_the_requested_later_snapsho
         return data
     run(cache_day(store,DAY,[SYMBOL],set(),tmp_path/'unused',fetch=fetch,now=END+1))
     result=run(rank_at(store,DAY,'09:40',[SYMBOL],set()))
-    assert result['as_of']==OPEN+600 and result['source_as_of']==OPEN+540
+    assert result['as_of']==OPEN+600 and result['source_as_of']==OPEN+300
     assert not result['ranks'] and not result['complete']
     assert any(e['reason']=='requested_minute_unavailable' for e in result['errors'])
 

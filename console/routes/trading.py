@@ -8,10 +8,26 @@ from console.schemas import OpeningVwapPrepareRequest, RecordCleanupRequest
 from console.dependencies import get_services, require_trader
 from fastapi import APIRouter, Query
 from fastapi import HTTPException
-from console.schemas import QuoteLeaseRequest
+from console.schemas import QuoteLeaseRequest, Ema9TouchWatchRequest
 from hashlib import sha256
+from engine.ema9_touch_feed import watch_owner
 
 router = APIRouter()
+
+
+@router.post('/api/market/ema9-touch-watch')
+async def api_ema9_touch_watch(req: Ema9TouchWatchRequest, trader: str = Depends(require_trader),
+                               *, services=Depends(get_services)):
+    context = services.trading.context
+    feed = getattr(context.collector, 'ema9_touches', None)
+    if feed is None:
+        raise HTTPException(409, 'EMA9实时提醒尚未加载，请重启控制台')
+    owner = watch_owner(trader, req.client_id)
+    try:
+        symbols = [context.auto_service.symbol(s) for s in req.symbols]
+        return feed.request(owner, symbols, req.ttl)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
 
 
 @router.post('/api/market/quote-lease')

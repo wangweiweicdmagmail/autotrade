@@ -28,6 +28,7 @@ from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 from engine.pine_price_events import PinePriceEventStream
 from engine.quote_feed import QuoteFeed
+from engine.ema9_touch_feed import Ema9TouchFeed
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ class RealtimeCollector:
     STARTUP_MAX_SECONDS = 180.0
     RESTART_COOLDOWN_SECONDS = 60.0
 
-    def __init__(self, symbols: List[str], *, audit=None, market_session="extended", default_session_symbols=(), ipo_watches=None, on_ipo_trade=None, credentials_path=None, research_spool=None):
+    def __init__(self, symbols: List[str], *, audit=None, market_session="extended", default_session_symbols=(), ipo_watches=None, on_ipo_trade=None, on_ema9_touch=None, credentials_path=None, research_spool=None):
         self.audit = audit
         self.research_spool = research_spool
         self.market_session = market_session
@@ -62,6 +63,7 @@ class RealtimeCollector:
         self.on_ipo_trade = on_ipo_trade
         self.on_pine_event = None
         self.price_events = PinePriceEventStream(self)
+        self.ema9_touches = Ema9TouchFeed(self,on_event=on_ema9_touch)
         self.market_data_mode = ''
         self.quotes = QuoteFeed(self)
         self.latest_minute_close = 0.0
@@ -152,6 +154,7 @@ class RealtimeCollector:
         logger.info("TV 订阅采集器启动: %d 个标的", len(self.symbols))
         self._drain_task = asyncio.create_task(self._stderr_drain(self._proc))
         self._reader_task = asyncio.create_task(self._reader_loop(self._proc))
+        self.ema9_touches.on_launch()
 
     async def _stderr_drain(self, proc: asyncio.subprocess.Process) -> None:
         """逐行排空 daemon stderr 写日志（[tv_cloud] 前缀，warning 级别）。
@@ -300,6 +303,11 @@ class RealtimeCollector:
                     self.price_events.accept(msg)
                 except Exception:
                     logger.exception("Pine实时触线事件接入失败")
+            elif msg.get('type') == 'ema9_touch_alert':
+                try:
+                    self.ema9_touches.accept(msg)
+                except Exception:
+                    logger.exception('EMA9触线提醒接入失败')
             elif msg.get('type') in ('quote', 'quote_reset'):
                 self.quotes.accept(msg)
             elif msg.get('type') == 'minute_price':

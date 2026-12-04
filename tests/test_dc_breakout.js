@@ -93,10 +93,10 @@ test('DC validation and sorting use counts, runs and timestamps without changing
 });
 test('production replay adds DC, archives its evidence and exposes all views under one minute',async()=>{
  const bars=up(30),as_of=bars.at(-1).time+60,datasets={'NASDAQ:TEST':{metadata,bars}};
- const actual=await replayRanking({datasets,as_of,day:'2026-11-27',market_session:'extended'});
+ const actual=await replayRanking({adaptiveRanking:false,datasets,as_of,day:'2026-11-27',market_session:'extended'});
  assert.equal(actual.complete,true);assert.equal(actual.sortings.dc_breakout.ranks[0].dc_count,10);
  const extended=[...bars,bar(as_of,9999)];
- const causal=await replayRanking({datasets:{'NASDAQ:TEST':{metadata,bars:extended}},as_of,day:'2026-11-27'});
+ const causal=await replayRanking({adaptiveRanking:false,datasets:{'NASDAQ:TEST':{metadata,bars:extended}},as_of,day:'2026-11-27'});
  assert.deepEqual(causal.sortings,actual.sortings);assert.deepEqual(causal.ranks,actual.ranks);
  const [position]=await createCalculator(getDefinition('opening_position'),{version:require('../package.json').dependencies.pinets})(input(bars),{tail:1});
  const [st]=await createCalculator(getDefinition('st_consistency'),{version:require('../package.json').dependencies.pinets})(input(bars),{tail:1});

@@ -9,6 +9,7 @@ const source = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
 const worker = source('extensions/autotrade-tv/worker.js');
 const bridge = source('extensions/autotrade-tv/console-bridge.js');
 const {inspectTradingViewGrid,markTradingViewEntries}=require('../extensions/autotrade-tv/chart-grid');
+const {highlightTradingViewSignals}=require('../extensions/autotrade-tv/signal-highlights');
 const application = source('console/static/app.js');
 const origin = 'http://192.0.2.10:8000';
 const chartUrl = 'https://cn.tradingview.com/chart/test/';
@@ -89,6 +90,7 @@ function client(tabId, name, { canSwitch = true, installed = true, injected = tr
         assert.equal(method, 'Runtime.evaluate');
         assert.ok(bindings.has(target.tabId));
         const tab = tabs.get(target.tabId);
+        if(expression.includes('function highlightTradingViewSignals'))snapshots.signalsTabId=target.tabId;
         tab.grid ||= ['CAPITALCOM:NAS100','CAPITALCOM:SPX500','NASDAQ:MSFT','NASDAQ:AAPL','NASDAQ:TSLA',tab.symbol];
         const columns=tab.columns||(tab.grid.length===8?4:2);
         const charts=tab.grid.map((_,i)=>({
@@ -107,7 +109,7 @@ function client(tabId, name, { canSwitch = true, installed = true, injected = tr
     },
   };
   const bridgeContext = vm.createContext({ chrome, document, window: consoleWindow, Event, CustomEvent: LocalEvent });
-  vm.runInNewContext(worker, { chrome, URL, inspectTradingViewGrid, markTradingViewEntries, clearTimeout, setTimeout: callback => setTimeout(callback, 10) });
+  vm.runInNewContext(worker, { chrome, URL, inspectTradingViewGrid, markTradingViewEntries, highlightTradingViewSignals, clearTimeout, setTimeout: callback => setTimeout(callback, 10) });
   if (injected) vm.runInContext(bridge, bridgeContext);
   let options;
   vm.runInNewContext(application, {
@@ -272,7 +274,7 @@ test('an older extension must upgrade instead of switching the first cell',async
  alice.dataset.autotradeTvBridge='7';
  await alice.ui.tvShow('NASDAQ:NVDA');
  assert.equal(alice.ui.tvExtensionState,'update');assert.equal(alice.ui.tvSetupVisible,true);
- assert.match(alice.ui.tvExtensionReason,/0\.8\.0/);
+ assert.match(alice.ui.tvExtensionReason,/0\.9\.0/);
  assert.deepEqual(alice.grid,before);assert.equal(alice.attachCount,attached);
 });
 
@@ -319,4 +321,20 @@ test('two clients bind distinct six/eight windows and never fall back to another
  alice.tabs.get(8).url='https://cn.tradingview.com/chart/other/';
  const stale=await alice.ui.requestTvBridge({id:'stale',type:'switch-grid',layout:'focus',symbols:b},3000);
  assert.equal(stale.ok,false);assert.deepEqual(alice.grid,ranked);
+});
+
+test('signal highlighting routes only to each clients bound layout and leaves all symbols unchanged',async()=>{
+ const alice=client(7,'alice'),bob=client(8,'bob'),host=client(9,'master');
+ await alice.bind();await bob.bind();const a=alice.symbol,b=bob.symbol;
+ const results=await Promise.all([
+  alice.ui.requestTvBridge({id:'signal-a',type:'signal-highlights',layout:'candidates',signals:[]},1500),
+  bob.ui.requestTvBridge({id:'signal-b',type:'signal-highlights',layout:'candidates',signals:[]},1500)]);
+ assert(results.every(r=>r.ok));assert.equal(alice.snapshots.signalsTabId,7);assert.equal(bob.snapshots.signalsTabId,8);
+ assert.equal(alice.symbol,a);assert.equal(bob.symbol,b);assert.equal(host.attachCount,0);
+ const denied=await alice.deliver({type:'signal-highlights',layout:'candidates',signals:[]},
+  {frameId:0,origin:'http://evil.example',tab:alice.consoleTab});
+ assert.equal(denied.ok,false);
+ alice.dataset.autotradeTvBridge='8';
+ const old=await alice.ui.requestTvBridge({id:'old-signals',type:'signal-highlights',layout:'candidates',signals:[]},500);
+ assert.equal(old.upgrade,true);assert.match(old.reason,/0\.9\.0/);
 });

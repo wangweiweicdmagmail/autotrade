@@ -152,7 +152,8 @@ def test_window_error_is_visible_without_holding_browser_readiness(console_app,m
     assert '多个副本' in console_app.lifecycle._startup_state['split_error']
     console_app.lifecycle._startup_state['browser_ready']=True
     stage=next(s for s in console_app.lifecycle._startup_status()['stages'] if s['key']=='browser')
-    assert stage['ready'] and '多个副本' in stage['detail']
+    assert not stage['ready'] and not stage['blocking'] and '多个副本' in stage['detail']
+    assert '工作区窗口未就绪' in stage['detail']
 
 
 def test_window_preparation_can_be_disabled_without_ui_commands(console_app,monkeypatch):

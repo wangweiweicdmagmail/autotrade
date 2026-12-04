@@ -78,6 +78,8 @@ async function markTradingViewEntries(entries,address) {
   const previousOwners=window.__autotradePositionSegments;
   const owners=previousOwners instanceof Map?previousOwners:new Map();
   window.__autotradePositionSegments=owners;
+  const cleanupOwners=window.__autotradePositionCleanup instanceof Map?window.__autotradePositionCleanup:new Map();
+  window.__autotradePositionCleanup=cleanupOwners;
   let marked=0;const failures=[];
   for(let i=0;i<tv.chartsCount();i++) {
     const api=tv.chart(i),widget=api.chartWidget?.()||api._chartWidget;
@@ -85,23 +87,46 @@ async function markTradingViewEntries(entries,address) {
     if(!rect||rect.width<50||rect.height<50)continue;
     const raw=widget.symbol?.(),shown=typeof raw?.value==='function'?raw.value():raw;
     if(typeof shown!=='string')continue;
+    const stillShown=()=>{
+      const requested=widget.symbol?.(),symbol=typeof requested?.value==='function'?requested.value():requested;
+      const loaded=widget.model?.()?.mainSeries?.()?.symbol?.();
+      return typeof symbol==='string'&&matches(symbol,shown)
+        &&(typeof widget.model!=='function'||typeof loaded==='string'&&matches(loaded,shown));
+    };
+    const readShapes=()=>{
+      if(!stillShown())throw Error('图格切股尚未完成，保留图形归属等待核对');
+      const rows=api.getAllShapes?.();
+      if(!Array.isArray(rows))throw Error('TV未返回完整图形列表，保留归属等待核对');
+      return new Set(rows.map(s=>s.id));
+    };
+    const removeOwned=old=>{
+      const shapes=readShapes();
+      for(const entity of old.entities)if(shapes.has(entity)){api.removeEntity(entity);cleanup.delete(entity);}
+    };
     const minutes=Number(api.resolution?.()||widget.resolution?.()?.value?.());
     const chartKey=typeof widget.id==='function'?widget.id():widget.id||widget._id||widget;
     let stored=owners.get(chartKey)||previousOwners?.get(widget);
     if(!stored)stored=new Map();owners.set(chartKey,stored);
+    let cleanup=cleanupOwners.get(chartKey);
+    if(!cleanup){cleanup=new Map();cleanupOwners.set(chartKey,cleanup);}
+    // Keep ownership even when TV temporarily returns an empty drawing list.
+    for(const old of stored.values())for(const entity of old.entities)cleanup.set(entity,old.symbol);
     const wanted=valid.filter(e=>matches(shown,e.symbol)),ids=new Set(wanted.map(e=>e.id));
-    const shapes=new Set((api.getAllShapes?.()||[]).map(s=>s.id));
-    // Clean up only arrows created by the previous AutoTrade display version.
-    const legacy=window.__autotradeEntryMarks?.get(widget);
-    if(legacy)for(const [id,old] of legacy)if(!old.pending&&matches(shown,old.symbol||'')) {
-      if(shapes.has(old.entity))api.removeEntity(old.entity);legacy.delete(id);
-    }
-    for(const [id,old] of stored) {
-      if(!matches(shown,old.symbol))continue;
-      if(!old.pending&&(!ids.has(id)||old.entities.some(entity=>!shapes.has(entity)))) {
-        old.entities.forEach(entity=>{if(shapes.has(entity))api.removeEntity(entity);});stored.delete(id);
+    try {
+      // Clean up only explicitly owned drawings, after the loaded series agrees.
+      const shapes=readShapes(),legacy=window.__autotradeEntryMarks?.get(widget);
+      if(legacy)for(const [id,old] of legacy)if(!old.pending&&matches(shown,old.symbol||'')) {
+        if(shapes.has(old.entity))api.removeEntity(old.entity);legacy.delete(id);
       }
-    }
+      for(const [id,old] of stored) {
+        if(!matches(shown,old.symbol))continue;
+        if(old.pending){try{await old.pending;}catch{}if(stored.get(id)!==old)continue;}
+        const current=readShapes();
+        if(!ids.has(id)||old.entities.length!==2||old.entities.some(entity=>!current.has(entity))) {
+          removeOwned(old);stored.delete(id);
+        }
+      }
+    }catch(error){failures.push({symbol:shown,reason:String(error)});continue;}
     for(const e of wanted) {
       try {
         if(!Number.isFinite(minutes)||minutes<=0)throw Error('仓位线段需要分钟图表');
@@ -118,7 +143,7 @@ async function markTradingViewEntries(entries,address) {
         const signature=JSON.stringify([e,start,minutes]);let old=stored.get(e.id);
         if(old?.pending){try{await old.pending;}catch{}old=stored.get(e.id);}
         if(old?.signature===signature){marked++;continue;}
-        if(old&&typeof api.getShapeById==='function') {
+        if(old?.entities.length===2&&typeof api.getShapeById==='function') {
           const pair=old.entities.map(entity=>api.getShapeById(entity));
           if(pair.every(shape=>typeof shape?.setPoints==='function')) {
             pair[0].setPoints(points(e.price));pair[1].setPoints(points(e.stop));
@@ -128,26 +153,36 @@ async function markTradingViewEntries(entries,address) {
             old.signature=signature;marked++;continue;
           }
         }
-        if(old){old.entities.forEach(entity=>api.removeEntity(entity));stored.delete(e.id);}
-        const state={entities:[],signature,pending:null,symbol:e.symbol};stored.set(e.id,state);
+        if(old){removeOwned(old);stored.delete(e.id);}
+        const state={entities:[],signature:null,pending:null,symbol:e.symbol};stored.set(e.id,state);
         state.pending=(async()=>{
           try {
             for(const [price,color,label] of [[e.price,'#f1c40f','成本 '+e.price.toFixed(2)+' · '+e.qty+'股'],[e.stop,'#ef4444','止损 '+e.stop.toFixed(2)]]) {
+              if(!stillShown())throw Error('图格标的已变化，保留待清理线段');
               const entity=await api.createMultipointShape(points(price),{shape:'trend_line',text:label,lock:true,
                 disableSelection:true,disableSave:true,disableUndo:true,zOrder:'top',
                 overrides:{linecolor:color,linewidth:2,linestyle:0,extendLeft:false,extendRight:false,
                   showLabel:true,textcolor:color,fontsize:12,bold:true,vertLabelsAlign:label.startsWith('成本')?'top':'bottom'}});
-              if(entity==null)throw Error('TV未返回原生线段ID');state.entities.push(entity);
+              if(entity==null)throw Error('TV未返回原生线段ID');state.entities.push(entity);cleanup.set(entity,e.symbol);
               alignEnd(api.getShapeById(entity),price);
-              const current=widget.symbol?.(),symbol=typeof current?.value==='function'?current.value():current;
-              if(typeof symbol!=='string'||!matches(symbol,e.symbol))throw Error('图格标的已变化，跳过仓位线段');
+              if(!stillShown())throw Error('图格标的已变化，保留待清理线段');
             }
-            state.pending=null;
-          }catch(error){state.entities.forEach(entity=>api.removeEntity(entity));stored.delete(e.id);throw error;}
+            state.signature=signature;
+          }catch(error){
+            try{removeOwned(state);stored.delete(e.id);}catch{/* Keep exact IDs for a later safe cleanup. */}
+            throw error;
+          }
         })();
-        await state.pending;marked++;
+        try{await state.pending;marked++;}finally{state.pending=null;}
       }catch(error){failures.push({id:e.id,reason:String(error)});}
     }
+    try{
+      const keep=new Set([...stored].filter(([id,v])=>ids.has(id)&&v.signature&&!v.pending).flatMap(([,v])=>v.entities));
+      const shapes=readShapes();
+      for(const [entity,symbol] of cleanup)if(matches(shown,symbol)&&!keep.has(entity)&&shapes.has(entity)){
+        api.removeEntity(entity);cleanup.delete(entity);
+      }
+    }catch(error){failures.push({symbol:shown,reason:String(error)});}
   }
   return {ok:failures.length===0,marked,failures};
 }

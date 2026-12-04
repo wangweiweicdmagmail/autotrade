@@ -170,7 +170,7 @@ test('changed risk during confirmation, cleared risk and an old server cannot su
  assert(!ui.calcSlot(ui.slots[0]).ready);
  assert.match(ui.calcSlot(ui.slots[0]).blockReason,/重启/);
  const html=fs.readFileSync(require.resolve('../console/static/index.html'),'utf8');
- assert.match(html,/slot\.orderType === 'LMT'" class="tile-quote"/);
+ assert.match(html,/\['LMT','EMA9_LMT'\]\.includes\(slot.orderType\)" class="tile-quote"/);
  assert.equal((html.match(/class="stop quote-val"/g)||[]).length,0);
 });
 
@@ -612,6 +612,62 @@ function userSideManual(ui,symbol){
  ui.manualEntryCandidates.rows.forEach(row=>Object.assign(row,{recommended_side:row.side,recommended_direction:row.direction,
   recommendation_fact:row.direction_fact}));
 }
+
+function ema9Manual(ui,symbol){
+ userSideManual(ui,symbol);
+ ui.status.manual_entry_types=['market','vwap_limit','ema9_limit'];
+ const window=Math.floor(now/300)*300;
+ Object.assign(ui.market[symbol],{e9pb:{time:window,ema_9:100.234,indicator_basis_time:window-300,indicator_known_at:window},
+  e9pb_c:{time:window-300,atr:2},bar_c:{time:window-300}});
+}
+
+test('EMA9 touch opens a limit draft without sending, using one ATR and the real nine-period model',async()=>{
+ for(const side of ['long','short']){
+  const {ui,symbol,requests}=setup();ema9Manual(ui,symbol);
+  const time=Math.floor(now/300)*300;
+  ui.now=now;ui.ema9WatchSource={};ui.deckCollapsed=true;ui.demoMode=false;
+  ui.openEma9TouchEntry({symbol,time});
+  const draft=ui.slots[0];assert.equal(draft.orderType,'EMA9_LMT');assert(!ui.deckCollapsed);
+  assert.equal(requests.length,0);
+  draft.stopMode='vwap_sigma';ui.setManualEntrySide(0,side);
+  ui.market[symbol].bar.low=80;ui.market[symbol].bar.high=120;
+  ui.market[symbol].ts.ema_9=777;ui.market[symbol].ts_c.atr=999;
+  const row=ui.calcSlot(draft);assert(row.ready,row.blockReason);
+  assert.equal(row.limitPx,100.23);assert.equal(row.stopPx,side==='long'?98.23:102.23);
+  assert.equal(row.qty,250);assert.equal(row.manualStopMode,'atr_1');
+  assert(ui.manualEntryChecks(row).every(c=>c.ok));
+  await ui.placeOrder(row);
+  assert.equal(requests.length,1);const body=requests[0].body;
+  assert.equal(body.limit_type,'ema9_limit');assert.equal(body.manual_stop_mode,'atr_1');
+  assert.equal(body.entry_mode,'rhythm_atr');assert.equal(body.side,side);
+  assert.match(body.reason,/EMA9限价.*1×ATR止损/);
+  ui.openRhythmTrade({symbol});assert.equal(draft.orderType,'MKT');
+ }
+});
+
+test('EMA9 limit never silently falls back when the model, ATR or backend support is missing',()=>{
+ for(const fault of ['model','atr','stale','future','wrong_window','backend']){
+  const {ui,symbol}=setup();ema9Manual(ui,symbol);
+  const draft=ui.slots[0];draft.symbol=symbol;ui.setCandidateOrderType(0,'EMA9_LMT');
+  if(fault==='model')delete ui.market[symbol].e9pb;
+  if(fault==='atr')delete ui.market[symbol].e9pb_c;
+  if(fault==='stale')ui.market[symbol].e9pb.indicator_known_at-=180;
+  if(fault==='future')ui.market[symbol].e9pb.indicator_known_at+=60;
+  if(fault==='wrong_window')ui.market[symbol].e9pb.indicator_basis_time-=300;
+  if(fault==='backend')ui.status.manual_entry_types=['market','vwap_limit'];
+  const row=ui.calcSlot(draft);assert(!row.ready,fault);assert.equal(row.qty,0,fault);
+  assert.equal(row.orderType,'EMA9_LMT');
+ }
+});
+
+test('EMA9 limit with ATR does not depend on VWAP rails and changing type during confirmation sends nothing',async()=>{
+ const {ui,symbol,requests}=setup();ema9Manual(ui,symbol);
+ const draft=ui.slots[0];draft.symbol=symbol;ui.setCandidateOrderType(0,'EMA9_LMT');
+ ui.setManualEntrySide(0,'short');ui.manualEntryCandidates.rows[0].direction_fact={ready:false};
+ const row=ui.calcSlot(draft);assert(row.ready,row.blockReason);
+ ui.confirmSlowMarketEntry=async()=>{ui.setCandidateOrderType(0,'MKT');return true;};
+ await ui.placeOrder(row);assert.equal(requests.length,0);
+});
 
 test('new manual cards default to one sigma with mirrored risk sizing and submit that exact stop mode',async()=>{
  for(const side of ['long','short'])for(const orderType of ['MKT','LMT']){

@@ -21,7 +21,7 @@ class ResearchService:
         self._backtest_history_lock = asyncio.Lock()
         self._local_pine_history = LocalPineHistory(context.paths.data_dir / "backtest_history.sqlite3")
         self._market_rhythm = MarketRhythmReader(context.paths.data_dir / "market_rhythm.json",
-            market_session=config.TV_MARKET_SESSION, symbols=[s for s in config.WATCHLIST if s not in config.TV_DEFAULT_SESSION_SYMBOLS
+            market_session=config.TV_MARKET_SESSION, adaptive_required=True, symbols=[s for s in config.WATCHLIST if s not in config.TV_DEFAULT_SESSION_SYMBOLS
                      or s in ('CAPITALCOM:NAS100', 'CAPITALCOM:SPX500')])
 
     def entry_candidates(self, now=None, *, ranking='trend', view='mixed'):

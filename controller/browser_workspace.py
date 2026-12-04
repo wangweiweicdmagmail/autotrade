@@ -8,6 +8,46 @@ from urllib.parse import quote, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 
+def browser_socket_url(endpoint):
+    """The browser endpoint exists even when macOS Chrome has no open tabs."""
+    address = urlsplit(endpoint)
+    if address.hostname not in {'localhost', '127.0.0.1', '::1'}:
+        raise RuntimeError('独立工作区只支持本机专用 Chrome')
+    opener = build_opener(ProxyHandler({}))
+    with opener.open(endpoint.rstrip('/')+'/json/version', timeout=3) as response:
+        value = json.load(response).get('webSocketDebuggerUrl')
+    socket = urlsplit(value or '')
+    if (socket.scheme not in {'ws', 'wss'} or socket.hostname not in {'localhost', '127.0.0.1', '::1'}
+            or socket.port != (address.port or (443 if address.scheme == 'https' else 80))
+            or not socket.path.startswith('/devtools/browser/') or socket.username or socket.password):
+        raise RuntimeError('Chrome未返回本机浏览器级调试入口')
+    return value
+
+
+async def create_first_window(endpoint, url):
+    """Create the initial window without depending on an existing page target."""
+    import websockets
+    from inspect import signature
+    socket_url = await asyncio.to_thread(browser_socket_url, endpoint)
+    options = {'open_timeout': 3, 'close_timeout': 1, 'max_size': 1024*1024}
+    if 'proxy' in signature(websockets.connect).parameters:
+        options['proxy'] = None
+    async with websockets.connect(socket_url, **options) as socket:
+        await socket.send(json.dumps({'id': 1, 'method': 'Target.createTarget',
+                                     'params': {'url': url, 'newWindow': True, 'background': True}}))
+        async with asyncio.timeout(5):
+            while True:
+                message = json.loads(await socket.recv())
+                if message.get('id') != 1:
+                    continue
+                if message.get('error'):
+                    raise RuntimeError('Chrome创建首个工作区窗口失败：'+str(message['error'].get('message', '未知错误')))
+                result = message.get('result') or {}
+                if not result.get('targetId'):
+                    raise RuntimeError('Chrome未确认首个工作区窗口')
+                return result
+
+
 async def ensure_independent_windows(endpoint: str, urls: list[str]) -> dict[str, str]:
     """Reuse exact pages; create missing pages in new windows, never close/reload.
 
@@ -31,9 +71,10 @@ async def ensure_independent_windows(endpoint: str, urls: list[str]) -> dict[str
             targets[url] = matches[0]['id']
             continue
         if not pages:
-            raise RuntimeError('专用 Chrome 尚无可连接的页面')
-        async with TradingViewCDPController(endpoint, target_id=pages[0]['id']) as browser:
-            created = await browser._send_cdp('Target.createTarget', {'url': url, 'newWindow': True, 'background': True})
+            created = await create_first_window(endpoint, url)
+        else:
+            async with TradingViewCDPController(endpoint, target_id=pages[0]['id']) as browser:
+                created = await browser._send_cdp('Target.createTarget', {'url': url, 'newWindow': True, 'background': True})
         if not created.get('targetId'):
             raise RuntimeError('Chrome未确认新窗口：'+url)
         targets[url] = created['targetId']

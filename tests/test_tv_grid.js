@@ -243,3 +243,52 @@ test('native widget recreation preserves position ownership by stable chart id',
  await f.marks([entry]);assert.equal(f.created.length,2);
  await f.marks([]);assert.equal(f.removed.length,2);
 });
+
+test('closing a hidden stock preserves owned IDs until the stock is shown and safely cleans only those lines',async()=>{
+ const f=fixture();await f.marks([entry]);
+ f.widgets[2].current='NASDAQ:NVDA';assert((await f.marks([])).ok);
+ assert.equal(f.removed.length,0);
+ f.widgets[2].current=entry.symbol;assert((await f.marks([])).ok);
+ assert.equal(f.removed.length,2);assert(f.shapes[2].has('user-drawing'));
+});
+
+test('async symbol switching and unavailable shape lists never discard ownership of a closed lot',async()=>{
+ const f=fixture();await f.marks([entry]);let loaded='NASDAQ:NVDA';
+ f.widgets[2].model=()=>({mainSeries:()=>({symbol:()=>loaded})});
+ const list=f.api[2].getAllShapes;f.api[2].getAllShapes=()=>[];
+ assert.equal((await f.marks([])).ok,false);assert.equal(f.removed.length,0);
+ loaded=entry.symbol;f.api[2].getAllShapes=()=>undefined;
+ assert.equal((await f.marks([])).ok,false);
+ f.api[2].getAllShapes=list;assert((await f.marks([])).ok);assert.equal(f.removed.length,2);
+});
+
+test('a close arriving during segment creation waits for the pair and removes it instead of leaving late drawings',async()=>{
+ const f=fixture(),create=f.api[2].createMultipointShape;let release;
+ f.api[2].createMultipointShape=async(...args)=>{if(!release)await new Promise(r=>release=r);return create(...args);};
+ const opening=f.marks([entry]);assert.equal(typeof release,'function');
+ const closing=f.marks([]);release();await opening;assert((await closing).ok);
+ assert.equal(f.created.length,2);assert.equal(f.removed.length,2);assert(f.shapes[2].has('user-drawing'));
+});
+
+test('changing stock during a delayed draw retains exact IDs for cleanup when its original stock returns',async()=>{
+ const f=fixture(),create=f.api[2].createMultipointShape;let release;
+ f.api[2].createMultipointShape=async(...args)=>{const id=await create(...args);await new Promise(r=>release=r);return id;};
+ const pending=f.marks([entry]);await new Promise(r=>setImmediate(r));
+ f.widgets[2].current='NASDAQ:NVDA';release();assert.equal((await pending).ok,false);
+ assert.equal(f.removed.length,0);f.widgets[2].current=entry.symbol;
+ assert((await f.marks([])).ok);assert.equal(f.removed.length,1);assert(f.shapes[2].has('user-drawing'));
+});
+
+test('a rejected removal retains ownership so a later retry can finish cleanup',async()=>{
+ const f=fixture();await f.marks([entry]);const remove=f.api[2].removeEntity;let fail=true;
+ f.api[2].removeEntity=id=>{if(fail)throw Error('not ready');return remove(id);};
+ assert.equal((await f.marks([])).ok,false);assert.equal(f.removed.length,0);
+ fail=false;assert((await f.marks([])).ok);assert.equal(f.removed.length,2);
+});
+
+test('a transient empty shape list does not orphan closed-position lines when TV finishes loading them',async()=>{
+ const f=fixture();await f.marks([entry]);const list=f.api[2].getAllShapes;
+ f.api[2].getAllShapes=()=>[];assert((await f.marks([])).ok);assert.equal(f.removed.length,0);
+ f.api[2].getAllShapes=list;assert((await f.marks([])).ok);assert.equal(f.removed.length,2);
+ assert(f.shapes[2].has('user-drawing'));
+});

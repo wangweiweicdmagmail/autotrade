@@ -992,44 +992,60 @@ class MonitoringService:
             except Exception as e:
                 logger.exception("反向FVG守卫异常: %s", e)
 
-    async def _eod_force_close_loop(self) -> None:
-        """15:45 美东时间强制平掉所有活跃仓位（日内不过夜）。"""
+    async def _eod_force_close_once(self, now=None) -> list:
+        """Normal-session EOD: act only in 15:58–16:00 ET, through common exits."""
         from zoneinfo import ZoneInfo
-        import datetime as _dt
+        from datetime import datetime
 
         et = ZoneInfo("America/New_York")
-        done_days: set = set()
+        now_et = datetime.now(et) if now is None else now.astimezone(et)
+        minute = now_et.hour * 60 + now_et.minute
+        if now_et.weekday() >= 5 or not 958 <= minute < 960:
+            return []
+        mgr = self.context.order_mgr
+        active = [lot for lot in mgr.list_lots(active_only=True)
+                  if lot['state'] in ('PENDING','ACTIVE') and not lot.get('external_managed')]
+        if not active:
+            return []
+        logger.warning('EOD 尾盘退出触发（15:58 ET起）：%d 个待处理批次',len(active))
+        results = []
+        for row in active:
+            lot_id = row['lot_id']
+            lot = mgr.get(lot_id)
+            if lot.entry_submission_pending:
+                result = dict(lot_id=lot_id,symbol=lot.symbol,action='wait',ok=False,
+                              detail='入场受理结果待核对，尾盘退出不重复发送',state=lot.state)
+                results.append(result)
+                self.context.events.record_event('eod_order_result',**result)
+                continue
+            if lot.state == 'PENDING':
+                self.context.events.record_event('eod_order_requested',lot_id=lot_id,
+                    symbol=lot.symbol,action='cancel',exit_reason='eod_cancel',scheduled_at=now_et.timestamp())
+                ok, detail = await mgr.cancel_lot(lot_id,cancel_reason='eod_cancel')
+                lot = mgr.get(lot_id)
+                result = dict(lot_id=lot_id,symbol=lot.symbol,action='cancel',ok=ok,
+                              detail=detail,state=lot.state,exit_reason='eod_cancel')
+                results.append(result)
+                self.context.events.record_event('eod_order_result',**result)
+            # The entry may have partially/fully filled during cancellation.
+            # Reread it, then use its exact remainder and existing stop/exit locks.
+            if lot.state == 'ACTIVE' and not lot.entry_submission_pending:
+                self.context.events.record_event('eod_order_requested',lot_id=lot_id,
+                    symbol=lot.symbol,action='close',exit_reason='eod',scheduled_at=now_et.timestamp())
+                ok, detail = await mgr.close_lot(lot_id,exit_reason='eod')
+                lot = mgr.get(lot_id)
+                result = dict(lot_id=lot_id,symbol=lot.symbol,action='close',ok=ok,
+                              detail=detail,state=lot.state,exit_reason='eod')
+                results.append(result)
+                self.context.events.record_event('eod_order_result',**result)
+        return results
+
+    async def _eod_force_close_loop(self) -> None:
+        """Every 30s during the final two minutes; CLOSING is never resubmitted."""
         while True:
             await asyncio.sleep(30.0)
             try:
-                now_et = _dt.datetime.now(et)
-                if now_et.hour == 15 and now_et.minute >= 45 and (now_et.minute < 59):
-                    day_key = now_et.strftime("%Y%m%d")
-                    if day_key in done_days:
-                        continue
-                    active = self.context.order_mgr.list_lots(active_only=True)
-                    logger.warning("EOD 强平触发：%d 个活跃仓位", len(active))
-                    all_ok = True
-                    for lot in active:
-                        if lot["state"] == "PENDING":
-                            ok, err = await self.context.order_mgr.cancel_lot(
-                                lot["lot_id"]
-                            )
-                        elif lot["state"] == "ACTIVE":
-                            ok, err = await self.context.order_mgr.close_lot(
-                                lot["lot_id"]
-                            )
-                        else:
-                            continue
-                        if not ok:
-                            all_ok = False
-                        logger.info(
-                            "EOD 处理 %s: %s",
-                            lot["lot_id"],
-                            "成功" if ok else f"失败({err})",
-                        )
-                    if all_ok:
-                        done_days.add(day_key)
+                await self._eod_force_close_once()
             except asyncio.CancelledError:
                 raise
             except Exception as e:

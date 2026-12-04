@@ -1375,3 +1375,10 @@ button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px soli
 .ipo-opening-status.ipo-error { color:#e8c369; }
 .ipo-opening-status>div { max-width:320px; white-space:normal; }
 .ipo-opening-status p { margin:5px 0; }
+
+/* Minute-stream EMA9 touch alerts share the existing entry-signal cards. */
+.entry-signal-filter { display:inline-flex; gap:3px; flex-wrap:wrap; }
+.entry-signal-filter button { border:1px solid var(--panel-border); border-radius:4px; background:transparent; color:var(--muted); font:inherit; padding:2px 6px; cursor:pointer; }
+.entry-signal-filter button.selected { color:#9ac5ff; border-color:#609cdf; background:#263c58; }
+.opening-feed-card.ema9-touch-card { width:160px; aspect-ratio:auto; border-color:#609cdf88; }
+.ema9-touch-card .signal-kind,.ema9-touch-card .opening-feed-symbol strong { color:#9ac5ff; }

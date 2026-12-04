@@ -2,6 +2,9 @@
 
 import json
 from .premarket_ranking import validate_premarket
+from .boundary_ranking import validate_boundary
+from .ema_vwap_ranking import validate_ema_vwap
+from .session_range_ranking import MODEL as SESSION_RANGE_MODEL, validate_session_range
 import math
 from pathlib import Path
 import threading
@@ -73,14 +76,15 @@ def _cohort_reason(frame):
             or cohort.get('policy') != 'exclude_confirmed_minute_gaps_v1'):
         return '缺数排除清单版本无效'
     universe = frame.get('universe')
+    adaptive_pre = (frame.get('scoring') or {}).get('model') == SESSION_RANGE_MODEL and frame['ranking_cycle']['phase'] == 'premarket'
     if (not isinstance(universe, list) or any(not isinstance(s,str) for s in universe)
-            or len(set(universe)) != len(universe) or set(universe) != set(frame['series'])):
+            or len(set(universe)) != len(universe) or (not set(frame['series']) <= set(universe) if adaptive_pre else set(universe) != set(frame['series']))):
         return '缺数排除清单与订阅股票池不一致'
     at = datetime.fromtimestamp(frame['as_of']-60, ZoneInfo('America/New_York'))
     opening = int(at.replace(hour=9,minute=30,second=0,microsecond=0).timestamp())
     expected = []
     for symbol in sorted(set(universe)-_RANKING_REFERENCES):
-        row = frame['series'][symbol]
+        row = frame['series'].get(symbol, {})
         if row.get('issue') != 'minute_gap':
             continue
         times = {p[0] for p in row['points']}
@@ -91,11 +95,16 @@ def _cohort_reason(frame):
     if cohort.get('excluded') != expected:
         return '缺数排除清单与原始分钟缺口不一致'
     eligible = sorted(set(universe)-_RANKING_REFERENCES-{r['symbol'] for r in expected})
+    if adaptive_pre:
+        eligible = [s for s in eligible if frame['series'].get(s, {}).get('last_closed') == frame['as_of']-60]
     if cohort.get('eligible') != eligible:
         return '三个排行榜的有效股票池不一致'
     for variant in [frame, *(frame.get('sortings') or {}).values()]:
         scoring = variant.get('scoring') or {}
         current_eligible = eligible
+        if scoring.get('model') == SESSION_RANGE_MODEL:
+            unavailable = {r['symbol'] for r in scoring.get('excluded', [])}
+            current_eligible = [s for s in eligible if s not in unavailable]
         if scoring.get('model') == 'premarket_midpoint_position_1m_v1':
             unavailable = validate_premarket(frame, variant)
             current_eligible = [s for s in eligible if s not in unavailable]
@@ -120,16 +129,21 @@ def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None
             or not math.isfinite(as_of) or as_of <= 0 or as_of % 60):
         return '等待完整的一分钟收盘时刻'
     scoring = frame.get('scoring')
-    if (not isinstance(scoring, dict) or scoring.get('model') != 'opening15_midpoint_v7'
-            or type(scoring.get('version')) is not int or scoring['version'] != 7
+    adaptive = isinstance(scoring, dict) and scoring.get('model') == SESSION_RANGE_MODEL
+    if (not isinstance(scoring, dict) or not (scoring.get('model') == 'opening15_midpoint_v7' and type(scoring.get('version')) is int and scoring['version'] == 7 or adaptive and type(scoring.get('version')) is int and scoring['version'] == 8)
             or scoring.get('stock_session') not in ('regular','extended')
             or market_session is not None and scoring.get('stock_session') != market_session):
         return '等待重建开盘小区间位置榜单'
     pending = scoring.get('pending')
     if not isinstance(pending, list):
         raise ValueError('候选评分就绪字段无效')
-    if isinstance(frame.get('ranking_session'), dict) and frame['ranking_session'].get('phase') == 'premarket':
-        return '盘前指标预热中；小区间与ST榜单09:45起按完整批次发布'
+    premarket = isinstance(frame.get('ranking_session'), dict) and frame['ranking_session'].get('phase') == 'premarket'
+    if premarket:
+        if not adaptive:
+            return '盘前指标预热中；小区间与ST榜单09:45起按完整批次发布'
+        reason = _premarket_reason(frame, expected_symbols, now)
+        if reason:
+            return reason
     if pending and any(r.get('reason')=='opening_range_forming' for r in pending if isinstance(r,dict)):
         n=max((r.get('completed_minutes',0) for r in pending if isinstance(r,dict)),default=0)
         return f'小区间形成中，已收盘{int(n)}/15分钟；09:45起发布榜单，手动开仓另按时间开关检查'
@@ -139,12 +153,12 @@ def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None
     coverage = frame.get('coverage')
     if (not isinstance(coverage, dict) or type(coverage.get('total')) is not int
             or coverage['total'] <= 0 or type(coverage.get('aligned')) is not int
-            or coverage['aligned'] != coverage['total'] or coverage.get('missing') != []):
+            or not premarket and (coverage['aligned'] != coverage['total'] or coverage.get('missing') != [])):
         return '等待一分钟收盘数据收齐'
     series = frame['series']
-    if len(series) != coverage['total'] or (expected_symbols is not None and set(series) != expected_symbols):
+    if not premarket and (len(series) != coverage['total'] or expected_symbols is not None and set(series) != expected_symbols):
         return '等待当前订阅股票池的一分钟收盘数据收齐'
-    for row in series.values():
+    for row in ([] if premarket else series.values()):
         stamp = row.get('last_closed')
         if (isinstance(stamp, bool) or not isinstance(stamp, (int, float))
                 or not math.isfinite(stamp) or stamp + 60 != as_of
@@ -158,7 +172,7 @@ def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None
         score=variant.get('scoring') or {}
         if score.get('pending'):
             names=', '.join(str(r.get('symbol','未知')) for r in score['pending'][:4])
-            label={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点'}[key]
+            label={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点','opening_boundary':'小区间边界','ema_vwap':'EMA9／VWAP'}[key]
             return f"{label} {score.get('ready',0)}/{score.get('eligible',0)}，等待 {names}"
     return ''
 
@@ -226,17 +240,20 @@ def _validate(frame):
             if top != [(row['rank'], row['symbol']) for row in views[view]]:
                 raise ValueError('全池名次与前十榜不一致')
 
+    if (frame.get('scoring') or {}).get('model') == SESSION_RANGE_MODEL:
+        validate_session_range(frame)
+
     variants=frame.get('sortings')
     if variants is not None:
-        if not isinstance(variants,dict) or not variants or not set(variants)<={'st_consistency','dc_breakout','premarket_position'}:
+        if not isinstance(variants,dict) or not variants or not set(variants)<={'st_consistency','dc_breakout','premarket_position','opening_boundary','ema_vwap'}:
             raise ValueError('候选排序算法声明无效')
         at=datetime.fromtimestamp(frame['as_of']-60,ZoneInfo('America/New_York'))
         opening=int(at.replace(hour=9,minute=30,second=0,microsecond=0).timestamp())
         for key, variant in variants.items():
             if not isinstance(variant,dict):raise ValueError('候选排序结构无效')
             score=variant.get('scoring') or {}
-            if key=='premarket_position':
-                validate_premarket(frame,variant)
+            if key in ('premarket_position','opening_boundary','ema_vwap'):
+                {'premarket_position':validate_premarket,'opening_boundary':validate_boundary,'ema_vwap':validate_ema_vwap}[key](frame,variant)
                 child={**frame,**variant};child.pop('sortings',None)
                 _validate(child)
                 continue
@@ -295,7 +312,8 @@ def _validate(frame):
 
 
 class MarketRhythmReader:
-    def __init__(self, path: Path, *, symbols=None, market_session=None):
+    def __init__(self, path: Path, *, symbols=None, market_session=None, adaptive_required=False):
+        self.adaptive_required = adaptive_required
         if market_session not in (None, "regular", "extended", "24h"):
             raise ValueError("榜单股票时段必须为regular或extended")
         self.market_session = market_session
@@ -345,7 +363,8 @@ class MarketRhythmReader:
         self._display_cache_at = saved.get('accepted_at')
         self._loaded_from_disk = True
         if ((self.expected_symbols is None or set(frame.get('universe') or frame['series']) == self.expected_symbols)
-                and (self.market_session is None or score.get('stock_session') == self.market_session)):
+                and (self.market_session is None or score.get('stock_session') == self.market_session)
+                and (not self.adaptive_required or score.get('model') == SESSION_RANGE_MODEL)):
             self._accepted, self._accepted_id = frame, identity
             self._accepted_at = saved.get('accepted_at')
         self._restored = True
@@ -395,11 +414,13 @@ class MarketRhythmReader:
             if as_of > now:
                 return {"status": "error", "message": "联动行情确认时间晚于当前时间", "tracks": [], "ranks": []}
             try:
-                reason = source_error or _batch_reason(frame, self.expected_symbols, now=now, market_session=self.market_session)
+                reason = source_error or ('等待五分钟区间切换榜单，旧榜仅供查看' if self.adaptive_required and (frame.get('scoring') or {}).get('model') != SESSION_RANGE_MODEL else '') or _batch_reason(frame, self.expected_symbols, now=now, market_session=self.market_session)
                 previous = self._accepted or self._display_cache or {}
                 missing_algorithms = set(previous.get('sortings') or {}) - set(frame.get('sortings') or {})
+                if (frame.get('scoring') or {}).get('model') == SESSION_RANGE_MODEL:
+                    missing_algorithms &= set(frame['ranking_cycle']['active_sortings'])
                 if not reason and missing_algorithms:
-                    labels={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点'}
+                    labels={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点','opening_boundary':'小区间边界','ema_vwap':'EMA9／VWAP'}
                     reason='等待'+ '、'.join(labels[k] for k in sorted(missing_algorithms))+'同分钟完整批次，保留上一批'
                 # Adding the observer is a schema upgrade, not a same-minute rank revision.
                 # Upgrade once at the same cutoff only when the old position board and
@@ -413,7 +434,8 @@ class MarketRhythmReader:
                     and old_sorts.keys()==new_sorts.keys()
                     and all(new_sorts.get(k)==v for k,v in old_sorts.items() if k!='dc_breakout'))
                 added_sort=(set(new_sorts)>set(old_sorts) and all(new_sorts.get(k)==v for k,v in old_sorts.items()))
-                upgrade = bool(self._accepted is not None and as_of == self._accepted['as_of']
+                policy_upgrade = (self._accepted is not None and as_of == self._accepted['as_of'] and (frame.get('scoring') or {}).get('model') == SESSION_RANGE_MODEL and (self._accepted.get('scoring') or {}).get('model') != SESSION_RANGE_MODEL)
+                upgrade = policy_upgrade or bool(self._accepted is not None and as_of == self._accepted['as_of']
                     and (added_sort or dc_upgrade)
                     and all(frame.get(k) == self._accepted.get(k)
                             for k in ('scoring','ranks','rankings','rank_positions'))
@@ -495,6 +517,7 @@ class MarketRhythmReader:
                     "day": frame.get('day'), "as_of": as_of, "accepted_at": snapshot_at},
                 "ranking_session": deepcopy(frame.get('ranking_session')),
                 "ranking_cohort": deepcopy(frame.get('ranking_cohort')),
+                **({"ranking_cycle": deepcopy(frame["ranking_cycle"])} if frame.get("ranking_cycle") else {}),
                 "ranking_batch_id": frame.get('ranking_batch_id'),
                 "ranking_snapshot": {'version': 1, 'id': snapshot_id, 'as_of': as_of,
                                      'day': frame.get('day'), 'accepted_at': snapshot_at},

@@ -1,5 +1,7 @@
 'use strict';
 const {PREMARKET_SCORE_CONTRACT,scorePremarketPosition}=require('./premarket_position');
+const {BOUNDARY_SCORE_CONTRACT,boundaryFromPosition,boundaryRankings}=require('./opening_boundary');
+const {EMA_VWAP_CONTRACT,scoreEmaVwap,compareEmaVwap}=require('./ema_vwap_ranking');
 
 // Read-only perception model. Never imports an execution model or broker adapter.
 const fs = require('node:fs/promises');
@@ -9,7 +11,8 @@ const {STOCK_SESSION,MINUTE_HISTORY,stockSession,hasSessionPrefix}=require('./ma
 const BETA = ['CAPITALCOM:NAS100', 'CAPITALCOM:SPX500'];
 const REFERENCES = new Set([...BETA, 'BLACKBULL:WTI', 'NASDAQ:QQQ', 'AMEX:SPY', 'NASDAQ:SMH',
   'AMEX:XLB', 'AMEX:XLP', 'AMEX:XLU', 'AMEX:XLV']);
-const {regularRankingScope}=require('./ranking_session');
+const {regularRankingScope,rankingInput}=require('./ranking_session');
+const {SESSION_RANGE_CONTRACT,sessionRangeState,scoreSessionRange}=require('./session_range_ranking');
 const COLUMNS = ['time', 'ema3', 'vwap', 'sigma', 'open', 'high', 'low', 'close', 'z', 'phase', 'direction'];
 function minuteSubscriptionOptions(referenceOnly, stockHistory=MINUTE_HISTORY,marketSession=STOCK_SESSION) {
   // Overnight, yesterday's full RTH needs its preceding RTH for EMA warm-up.
@@ -142,7 +145,7 @@ function referenceEvents(row) {
   }
   return events.sort((a,b)=>a.time-b.time||a.type.localeCompare(b.type)).slice(-48);
 }
-function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SESSION,openingPositions={},stConsistency=null,dcBreakout=null,premarketPositions=null}={}) {
+function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SESSION,openingPositions={},stConsistency=null,dcBreakout=null,premarketPositions=null,ema9Five=null,adaptiveRanking=false}={}) {
   // The minute collector also observes non-ranking instruments such as WTI.
   // Only the declared ranking universe may set the cutoff or count as coverage.
   const universe=new Set(symbols),all=Object.values(series).filter(s=>universe.has(s.symbol)), stocks=all.filter(s=>!BETA.includes(s.symbol));
@@ -163,7 +166,10 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
     current.push({...row,day,points,td,beta_ema9:betaEma,events:row.events.filter(e=>e.time+60<=asOf),metrics:null,
       issue,last_closed:points.at(-1)?.[0]??null});
   }
-  const fresh=current.filter(s=>s.last_closed+60===asOf), candidates=[],pending=[];
+  const cycle=adaptiveRanking?sessionRangeState(asOf):null;
+  const active=key=>!adaptiveRanking||cycle.active_sortings.includes(key);
+  if(adaptiveRanking){premarketPositions??={};if(active('ema_vwap'))ema9Five??={};}
+  const fresh=current.filter(s=>s.last_closed+60===asOf), candidates=[],pending=[],unavailable=[];
   // Exclude proven intraday source gaps from every sort, never a merely late
   // current minute or a PineTS calculation still in flight. Raw coverage stays
   // full-pool: the remaining cohort is published once at a common closed cutoff.
@@ -175,46 +181,50 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
   }).filter(s=>s.missing_minutes.length).sort((a,b)=>a.symbol.localeCompare(b.symbol));
   const excludedSymbols=new Set(excluded.map(s=>s.symbol));
   const cohort={version:1,policy:'exclude_confirmed_minute_gaps_v1',
-    eligible:[...symbols].filter(s=>!REFERENCES.has(s)&&!excludedSymbols.has(s)).sort(),excluded};
+    eligible:[...symbols].filter(s=>!REFERENCES.has(s)&&!excludedSymbols.has(s)&&(!adaptiveRanking||!premarket||fresh.some(r=>r.symbol===s))).sort(),excluded};
   const scored=fresh.filter(s=>!REFERENCES.has(s.symbol)&&!excludedSymbols.has(s.symbol));
-  for(const row of scored){
-    const facts=scoreTrend(row,openingPositions[row.symbol],asOf);
-    if(facts?.ready)candidates.push({symbol:row.symbol,...facts});
-    else if(facts)pending.push({symbol:row.symbol,reason:facts.reason,...(facts.completed_minutes!=null?{completed_minutes:facts.completed_minutes}:{})});
+  const bySymbol=new Map(scored.map(row=>[row.symbol,row]));
+  const scoringSymbols=adaptiveRanking?cohort.eligible:scored.map(row=>row.symbol);
+  for(const symbol of scoringSymbols){
+    const row=bySymbol.get(symbol);
+    const facts=adaptiveRanking?scoreSessionRange(row,openingPositions[symbol],premarketPositions[symbol],asOf):scoreTrend(row,openingPositions[symbol],asOf);
+    if(facts?.ready)candidates.push({symbol,...facts});
+    else if(facts?.excluded)unavailable.push({symbol,reason:facts.reason});
+    else if(facts)pending.push({symbol,reason:facts.reason,...(facts.completed_minutes!=null?{completed_minutes:facts.completed_minutes}:{})});
   }
   const allRankings=Object.entries(rankingViews(candidates,Infinity));
   const rankings=Object.fromEntries(allRankings.map(([view,rows])=>[view,rows.slice(0,10)]));
   const rankPositions=Object.fromEntries(allRankings.map(([view,rows])=>
     [view,Object.fromEntries(rows.map(({symbol,rank})=>[symbol,rank]))]));
   let sortings;
-  if(stConsistency!==null){
+  if(stConsistency!==null&&active('st_consistency')){
     const rows=[],waiting=[];
-    for(const row of scored){
-      const facts=scoreStConsistency(row,stConsistency[row.symbol],asOf);
-      if(facts.ready)rows.push({symbol:row.symbol,...facts});
-      else waiting.push({symbol:row.symbol,reason:facts.reason});
+    for(const symbol of scoringSymbols){
+      const facts=scoreStConsistency(bySymbol.get(symbol),stConsistency[symbol],asOf);
+      if(facts.ready)rows.push({symbol,...facts});
+      else waiting.push({symbol,reason:facts.reason});
     }
     const allSt=Object.entries(rankingViews(rows,Infinity));
     const views=Object.fromEntries(allSt.map(([view,ranked])=>[view,ranked.slice(0,10)]));
     sortings={st_consistency:{scoring:{...ST_SCORE_CONTRACT,stock_session:marketSession,pending:waiting,eligible:rows.length+waiting.length,ready:rows.length},
       ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allSt.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
   }
-  if(dcBreakout!==null){
+  if(dcBreakout!==null&&active('dc_breakout')){
     const rows=[],waiting=[];
-    for(const row of scored){
-      const facts=scoreDcBreakout(row,dcBreakout[row.symbol],asOf);
-      if(facts.ready)rows.push({symbol:row.symbol,...facts});else waiting.push({symbol:row.symbol,reason:facts.reason});
+    for(const symbol of scoringSymbols){
+      const facts=scoreDcBreakout(bySymbol.get(symbol),dcBreakout[symbol],asOf);
+      if(facts.ready)rows.push({symbol,...facts});else waiting.push({symbol,reason:facts.reason});
     }
     const allDc=Object.entries(rankingViews(rows,Infinity,compareDcScores));
     const views=Object.fromEntries(allDc.map(([view,ranked])=>[view,ranked.slice(0,10)]));
     sortings={...sortings,dc_breakout:{scoring:{...DC_SCORE_CONTRACT,stock_session:marketSession,pending:waiting,eligible:rows.length+waiting.length,ready:rows.length},
       ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allDc.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
   }
-  if(premarketPositions!==null){
+  if(premarketPositions!==null&&active('premarket_position')){
     const rows=[],waiting=[],unavailable=[];
     for(const symbol of cohort.eligible){
       const row=scored.find(r=>r.symbol===symbol);
-      const facts=scorePremarketPosition(row,premarketPositions[symbol],asOf);
+      const facts=scorePremarketPosition(row,premarketPositions[symbol],asOf,{allowPremarket:adaptiveRanking});
       if(facts.ready)rows.push({symbol,...facts});
       else if(facts.excluded)unavailable.push({symbol,reason:facts.reason});
       else waiting.push({symbol,reason:facts.reason});
@@ -226,23 +236,56 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
       pending:waiting,excluded:unavailable,eligible:rows.length+waiting.length,ready:rows.length},
       ranks:views.mixed,rankings:views,rank_positions:Object.fromEntries(allPm.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
   }
+  if(active('opening_boundary')&&(Object.keys(openingPositions).length||adaptiveRanking)){
+    const rows=[],waiting=[],bySymbol=new Map(candidates.map(r=>[r.symbol,r]));
+    for(const symbol of cohort.eligible){
+      const facts=bySymbol.get(symbol);
+      if(facts?.ready)rows.push(boundaryFromPosition(facts));
+      else waiting.push({symbol,reason:pending.find(r=>r.symbol===symbol)?.reason||'opening_position_minute_pending'});
+    }
+    const allBoundary=Object.entries(boundaryRankings(rows));
+    const views=Object.fromEntries(allBoundary.map(([view,ranked])=>[view,ranked.slice(0,10)]));
+    sortings={...sortings,opening_boundary:{scoring:{...BOUNDARY_SCORE_CONTRACT,stock_session:marketSession,
+      pending:waiting,eligible:rows.length+waiting.length,ready:rows.length},ranks:views.mixed,rankings:views,
+      rank_positions:Object.fromEntries(allBoundary.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
+  }
+  const emaFacts={};
+  if(ema9Five!==null&&active('ema_vwap')){
+    const rows=[],waiting=[];
+    for(const symbol of cohort.eligible){
+      const history=ema9Five[symbol],row=scored.find(r=>r.symbol===symbol);
+      const facts=history?.session===marketSession?scoreEmaVwap(row,history,asOf):{ready:false,reason:'ema9_pinets_pending'};
+      if(facts.ready){rows.push({symbol,...facts});emaFacts[symbol]=facts;}
+      else waiting.push({symbol,reason:facts.reason});
+    }
+    const allEma=Object.entries(rankingViews(rows,Infinity,compareEmaVwap));
+    const views=Object.fromEntries(allEma.map(([view,ranked])=>[view,ranked.slice(0,10)]));
+    sortings={...sortings,ema_vwap:{scoring:{...EMA_VWAP_CONTRACT,stock_session:marketSession,pending:waiting,
+      eligible:rows.length+waiting.length,ready:rows.length},ranks:views.mixed,rankings:views,
+      rank_positions:Object.fromEntries(allEma.map(([view,ranked])=>[view,Object.fromEntries(ranked.map(r=>[r.symbol,r.rank]))]))}};
+  }
   return {version:1,generated_at:now,as_of:asOf,day,columns:COLUMNS,...(sortings?{sortings}:{}),beta:BETA,ranks:rankings.mixed,rankings,rank_positions:rankPositions,
-    universe:[...symbols],ranking_cohort:cohort,
+    universe:[...symbols],ranking_cohort:cohort,...(cycle?{ranking_cycle:cycle}:{}),
     ranking_session:{version:1,phase:premarket?'premarket':'regular',
       cohort:premarket?'available':'complete',ready_after:premarket?asOf+10:asOf},
-    scoring:{...SCORE_CONTRACT,stock_session:marketSession,pending,eligible:candidates.length+pending.length,ready:candidates.length},
+    scoring:{...(adaptiveRanking?SESSION_RANGE_CONTRACT:SCORE_CONTRACT),stock_session:marketSession,pending,...(adaptiveRanking?{excluded:unavailable.sort((a,b)=>a.symbol.localeCompare(b.symbol))}:{}),eligible:candidates.length+pending.length,ready:candidates.length},
     coverage:{received:current.length,aligned:fresh.length,ready:fresh.filter(s=>!s.issue).length,total:symbols.length,
       missing:symbols.filter(s=>!fresh.some(row=>row.symbol===s)),
       excluded:fresh.filter(s=>s.issue).map(s=>({symbol:s.symbol,reason:s.issue}))},
-    series:Object.fromEntries(current.map(s=>[s.symbol,{...s,...(stConsistency?.[s.symbol]?.time===s.last_closed?{st_consistency:stConsistency[s.symbol]}:{}),...(dcBreakout?.[s.symbol]?.time===s.last_closed?{dc_breakout:dcBreakout[s.symbol]}:{}),...(premarketPositions?.[s.symbol]?.time===s.last_closed?{premarket_position:premarketPositions[s.symbol]}:{}),metrics:undefined,events:referenceEvents(s)}]))};
+    series:Object.fromEntries(current.map(s=>[s.symbol,{...s,...(ema9Five?.[s.symbol]?{ema9_5m:{...ema9Five[s.symbol],values:ema9Five[s.symbol].values.filter(v=>v.known_at<=asOf)}}:{}),...(emaFacts[s.symbol]?{ema_vwap:emaFacts[s.symbol]}:{}),...(openingPositions[s.symbol]?.time===s.last_closed?{opening_position:openingPositions[s.symbol]}:{}),...(stConsistency?.[s.symbol]?.time===s.last_closed?{st_consistency:stConsistency[s.symbol]}:{}),...(dcBreakout?.[s.symbol]?.time===s.last_closed?{dc_breakout:dcBreakout[s.symbol]}:{}),...(premarketPositions?.[s.symbol]?.time===s.last_closed?{premarket_position:premarketPositions[s.symbol]}:{}),metrics:undefined,events:referenceEvents(s)}]))};
 }
-function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFrame=null,onError=()=>{},clock=()=>Date.now()/1000}) {
-  const series={},signatures=new Map(),openingPositions={},openingKeys=new Map(),stConsistency={},stKeys=new Map(),dcBreakout={},dcKeys=new Map(),premarketKeys=new Map(),fiveMinute={},fiveKeys=new Map(),published=new Map(); let premarketPositions=null,dirty=false,busy=false,changedAt=0,repairStatus=null,repairKey='';
+function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFrame=null,onError=()=>{},clock=()=>Date.now()/1000,adaptiveRanking=false}) {
+  const series={},rankingSeries={},rankingSignatures=new Map(),signatures=new Map(),openingPositions={},openingKeys=new Map(),stConsistency={},stKeys=new Map(),dcBreakout={},dcKeys=new Map(),premarketKeys=new Map(),fiveMinute={},fiveKeys=new Map(),published=new Map(); let ema9Five=null,premarketPositions=null,dirty=false,busy=false,changedAt=0,repairStatus=null,repairKey='';
   function changed(now){if(!dirty)changedAt=now;dirty=true;}
   return {
     observeRepairStatus(value,now){
       const key=JSON.stringify(value);if(key===repairKey)return;
       repairKey=key;repairStatus=value;changed(now);
+    },
+    observeEma9Five(symbol,output,now){
+      if(REFERENCES.has(symbol))return;
+      const key=JSON.stringify(output??null);if(ema9Five?.[symbol]&&JSON.stringify(ema9Five[symbol])===key)return;
+      ema9Five??={};ema9Five[symbol]=output??null;changed(now);
     },
     observePremarketPosition(symbol,output,now){
       if(REFERENCES.has(symbol))return;
@@ -289,7 +332,19 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
         delete series[symbol];
         try{onError({symbol,message:String(error.message||error)});}catch{}
       }
-      changed(now);
+      if(adaptiveRanking){
+        try{
+          const input=rankingInput(closed,now,{publicationSeconds:300,includePremarket:true});
+          const key=JSON.stringify([input,previousRange,daily]);
+          if(input.length&&rankingSignatures.get(symbol)!==key){
+            rankingSeries[symbol]={...calculateSeries(symbol,input,now,daily,{marketSession}),previous_range:previousRange,source:series[symbol]?.source};
+            rankingSignatures.set(symbol,key);changed(now);
+          }
+        }catch(error){
+          delete rankingSeries[symbol];rankingSignatures.delete(symbol);changed(now);
+          try{onError({symbol,message:'ranking: '+String(error.message||error)});}catch{}
+        }
+      }else changed(now);
     },
     confirmedState(symbol, now) {
       const row=series[symbol],last=row?.td?.counts?.at(-1),point=row?.points?.at(-1);
@@ -314,7 +369,8 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
       if (!dirty||busy||!cachePath||now-changedAt<3) return;
       busy=true; dirty=false;
       try {
-        const frame=buildFrame(series,symbols,now,fiveMinute,{marketSession,openingPositions,stConsistency,dcBreakout,premarketPositions});
+        const frame=buildFrame(adaptiveRanking?rankingSeries:series,symbols,now,fiveMinute,{marketSession,openingPositions,stConsistency,dcBreakout,premarketPositions,ema9Five,adaptiveRanking});
+        if(adaptiveRanking&&frame.as_of%300){dirty=true;return;}
         if(repairStatus)frame.minute_repair=repairStatus;
         // Give simultaneous subscriptions ten seconds to coalesce. No per-stock
         // publication, and no frozen batch containing only the first arrival.
@@ -329,7 +385,7 @@ function createMarketRhythm({symbols,cachePath,marketSession=STOCK_SESSION,onFra
         await fs.rename(temporary,cachePath);
       } catch(error) {dirty=true; throw error;} finally {busy=false;}
     },
-    reset(symbol) {if(premarketPositions)delete premarketPositions[symbol];premarketKeys.delete(symbol);delete stConsistency[symbol];stKeys.delete(symbol);delete dcBreakout[symbol];dcKeys.delete(symbol);delete openingPositions[symbol];openingKeys.delete(symbol);signatures.delete(symbol);fiveKeys.delete(symbol);published.delete(symbol);delete fiveMinute[symbol];delete series[symbol];dirty=true;},
+    reset(symbol) {delete rankingSeries[symbol];rankingSignatures.delete(symbol);if(ema9Five)delete ema9Five[symbol];if(premarketPositions)delete premarketPositions[symbol];premarketKeys.delete(symbol);delete stConsistency[symbol];stKeys.delete(symbol);delete dcBreakout[symbol];dcKeys.delete(symbol);delete openingPositions[symbol];openingKeys.delete(symbol);signatures.delete(symbol);fiveKeys.delete(symbol);published.delete(symbol);delete fiveMinute[symbol];delete series[symbol];dirty=true;},
   };
 }
 module.exports={BETA,COLUMNS,REFERENCES,calculateSeries,buildFrame,createMarketRhythm,session,minuteSubscriptionOptions};

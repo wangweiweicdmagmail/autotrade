@@ -26,7 +26,7 @@ if premarket
 float width = rangeHigh - rangeLow
 float midpoint = (rangeHigh + rangeLow) / 2.0
 // 0 forming; 1 usable; negative statuses explain unavailable references.
-int status = not regular ? 0 : not historyReady ? -3 : rangeBars == 0 ? -1 : na(width) or width <= 0 ? -2 : 1
+int status = not (premarket or regular) ? 0 : not historyReady ? -3 : rangeBars == 0 ? -1 : na(width) or width <= 0 ? -2 : 1
 bool ready = status == 1
 float position = ready ? (close - midpoint) / (width / 2.0) : na
 plot(position, "Premarket_Position", color=position > 0 ? color.lime : color.red, offset=0)

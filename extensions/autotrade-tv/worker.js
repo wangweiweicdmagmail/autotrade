@@ -1,5 +1,5 @@
 const bridgeId = 'autotrade-tv-console';
-if (typeof importScripts === 'function') importScripts('chart-grid.js');
+if (typeof importScripts === 'function') importScripts('chart-grid.js', 'signal-highlights.js');
 const tradingViewHosts = new Set(['www.tradingview.com', 'cn.tradingview.com']);
 let pendingSwitch = Promise.resolve();
 const latestSwitchByWindow = new Map();
@@ -106,6 +106,12 @@ async function chartInConsoleWindow(sender, role = null) {
 }
 
 async function switchSymbol(message, sender) {
+  if(message.type==='signal-highlights') {
+    if(!Array.isArray(message.signals)||message.signals.length>32||!['candidates','focus'].includes(message.layout))
+      return {ok:false,reason:'图表提醒范围无效'};
+    const {tab,address,boundAcrossWindows}=await chartInConsoleWindow(sender,message.layout);
+    return evaluateChart(tab.id,address,message.signals,sender.tab,'signals',boundAcrossWindows,message.layout);
+  }
   if(message.type==='mark-entries') {
     if(!Array.isArray(message.entries)||message.entries.length>200)return{ok:false,reason:'成交标记数量无效'};
     const {tab,address,boundAcrossWindows}=await chartInConsoleWindow(sender,message.layout||null);
@@ -143,7 +149,7 @@ async function evaluateChart(tabId, chart, symbol, sourceTab = null, grid = fals
         return { ok: false, reason: '标签页归属已变化，请重新点击标的。' };
       }
     }
-    const inspector=grid==='markers'?markTradingViewEntries:inspectTradingViewGrid;
+    const inspector=grid==='signals'?highlightTradingViewSignals:grid==='markers'?markTradingViewEntries:inspectTradingViewGrid;
     const expression = `(${inspector.toString()})(${JSON.stringify(symbol)}, ${JSON.stringify(chart)}`;
     let expected = null;
     for (let attempt = 0; attempt <= 15; attempt += 1) {
@@ -177,7 +183,7 @@ async function chartStatus(sender) {
   if (!consoleOrigin || sender.frameId !== 0 || sender.origin !== consoleOrigin) return { ok: false };
   try {
     await chartInConsoleWindow(sender);
-    return { installed: true, ready: true };
+    return { installed: true, ready: true, signal_highlights_version: 1 };
   } catch (error) {
     return { installed: true, ready: false, reason: error.message };
   }
@@ -192,7 +198,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     chartStatus(sender).then(reply, () => reply({ ok: false }));
     return true;
   }
-  if (!['switch-symbol','switch-grid','mark-entries'].includes(message?.type)) return false;
+  if (!['switch-symbol','switch-grid','mark-entries','signal-highlights'].includes(message?.type)) return false;
   const windowId = sender.tab?.windowId;
   const queueKey=windowId+':'+message.type+':'+(message.layout||'default');
   const request = {};

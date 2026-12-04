@@ -164,3 +164,65 @@ def test_independent_windows_reuse_exact_pages_and_create_only_missing_in_new_wi
     with pytest.raises(RuntimeError,match='三个独立窗口'):
         run(workspace.ensure_independent_windows('http://localhost:9222',urls))
     assert len(commands)==2  # Never close/reload a chart to force separation.
+
+
+def test_live_chrome_with_zero_pages_bootstraps_first_window_then_three_distinct_windows(monkeypatch):
+    from controller import tv_cdp, window_chart
+    urls=['https://cn.tradingview.com/chart/eight/', 'https://cn.tradingview.com/chart/focus/', 'http://127.0.0.1:8000/']
+    pages=[];commands=[];windows={}
+    def create(url):
+        target='target-'+str(len(pages)+1); pages.append({'id':target,'url':url});windows[target]=len(pages)
+        return {'targetId':target}
+    async def first(endpoint,url):
+        assert not pages;commands.append(('browser',url));return create(url)
+    class Page:
+        def __init__(self,endpoint,*,target_id):self.id=target_id
+        async def __aenter__(self):assert self.id in windows;return self
+        async def __aexit__(self,*_):pass
+        async def window_id(self):return windows[self.id]
+        async def _send_cdp(self,method,params):
+            assert method=='Target.createTarget' and params['newWindow']
+            commands.append(('page',params['url']));return create(params['url'])
+    monkeypatch.setattr(window_chart,'_pages',lambda _:pages)
+    monkeypatch.setattr(workspace,'create_first_window',first)
+    monkeypatch.setattr(tv_cdp,'TradingViewCDPController',Page)
+    result=run(workspace.ensure_independent_windows('http://localhost:9222',urls))
+    assert list(result)==urls and [kind for kind,_ in commands]==['browser','page','page']
+    assert len(set(windows.values()))==3
+    assert run(workspace.ensure_independent_windows('http://localhost:9222',urls))==result
+    assert len(commands)==3
+
+
+@pytest.mark.parametrize('socket_url',[
+    'ws://192.0.2.1:9222/devtools/browser/id', 'ws://localhost:9999/devtools/browser/id',
+    'ws://localhost:9222/devtools/page/id', None,
+])
+def test_browser_socket_metadata_cannot_redirect_to_another_host_port_or_page(monkeypatch,socket_url):
+    class Response:
+        def __enter__(self):return self
+        def __exit__(self,*_):pass
+        def read(self):return json.dumps({'webSocketDebuggerUrl':socket_url}).encode()
+    monkeypatch.setattr(workspace,'build_opener',lambda *_:type('Opener',(),{'open':lambda *_a,**_k:Response()})())
+    with pytest.raises(RuntimeError,match='本机浏览器级'):workspace.browser_socket_url('http://localhost:9222')
+
+
+@pytest.mark.parametrize('failure',[False,True])
+def test_first_window_uses_browser_socket_without_existing_page_and_requires_explicit_ack(monkeypatch,failure):
+    import websockets
+    sent=[];connected=[]
+    replies=[{'method':'Target.targetCreated','params':{}},
+             {'id':1,'error':{'message':'creation denied'}} if failure else {'id':1,'result':{'targetId':'first'}}]
+    class Socket:
+        async def __aenter__(self):return self
+        async def __aexit__(self,*_):pass
+        async def send(self,value):sent.append(json.loads(value))
+        async def recv(self):return json.dumps(replies.pop(0))
+    def connect(url,*,proxy=None,**options):
+        connected.append((url,proxy,options));return Socket()
+    monkeypatch.setattr(workspace,'browser_socket_url',lambda _: 'ws://127.0.0.1:9222/devtools/browser/test')
+    monkeypatch.setattr(websockets,'connect',connect)
+    if failure:
+        with pytest.raises(RuntimeError,match='creation denied'):run(workspace.create_first_window('http://localhost:9222','https://cn.tradingview.com/chart/eight/'))
+    else:assert run(workspace.create_first_window('http://localhost:9222','https://cn.tradingview.com/chart/eight/'))=={'targetId':'first'}
+    assert connected[0][1] is None
+    assert sent==[{'id':1,'method':'Target.createTarget','params':{'url':'https://cn.tradingview.com/chart/eight/','newWindow':True,'background':True}}]

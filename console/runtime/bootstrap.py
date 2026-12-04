@@ -200,6 +200,7 @@ class ConsoleServices:
             default_session_symbols=config.TV_DEFAULT_SESSION_SYMBOLS,
             ipo_watches=config.IPO_OPENING_WATCHES,
             on_ipo_trade=self.ipo_alerts.refresh,
+            on_ema9_touch=lambda event:self.events.record_event("ema9_touch",signal=event),
             credentials_path=credentials_path,
             research_spool=self.research_archive.spool,
         )

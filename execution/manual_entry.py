@@ -2,6 +2,44 @@
 from domain.contracts import finite_number
 
 PROFIT_BREAKEVEN_KEY = 'manual_profit_breakeven'
+MANUAL_ENTRY_TYPES = ('market', 'vwap_limit', 'ema9_limit')
+
+
+def ema9_limit_reference(data, now):
+    """Read the real EMA9 Pine output; never substitute the legacy EMA7 model.
+
+    This is the minute-clocked, forming five-minute EMA, not a reconstruction
+    from Quote or the alert's historical first-touch value.
+    """
+    raw = data.get('e9pb') or {}
+    ema, basis, known = (finite_number(raw.get(key))
+                         for key in ('ema_9', 'indicator_basis_time', 'indicator_known_at'))
+    window = int(now // 300) * 300
+    if (ema is None or ema <= 0 or basis is None or basis % 300 != 0
+            or known is None or known % 60 != 0 or not basis < known <= basis + 300
+            or not 0 <= now - known <= 120
+            or not (basis == window or basis + 300 == window and known == window)):
+        raise ValueError('五分钟EMA9限价未就绪，请等待最新本地指标')
+    price = round(ema, 2)
+    if price <= 0:
+        raise ValueError('EMA9限价取整后无效')
+    return dict(version=1, source='e9pb.ema_9', interval_seconds=300,
+                ema9=ema, price=price, indicator_basis_time=basis,
+                indicator_known_at=known, indicator_revision=raw.get('indicator_revision'),
+                pricing_policy='minute_clocked_ema9_fixed_limit_v1')
+
+
+def ema9_limit_stop(data, side, reference, now):
+    """One confirmed five-minute ATR(14) from the EMA limit, mirrored by side."""
+    raw = data.get('e9pb_c') or {}
+    atr, stamp = finite_number(raw.get('atr')), finite_number(raw.get('time'))
+    if (atr is None or atr <= 0 or stamp != int(now // 300) * 300 - 300
+            or stamp != (data.get('bar_c') or {}).get('time')):
+        raise ValueError('五分钟确认ATR未就绪，无法计算EMA9限价止损')
+    stop = round(reference + (-1 if side == 'long' else 1) * atr, 2)
+    if side not in ('long', 'short') or not (0 < stop < reference if side == 'long' else 0 < reference < stop):
+        raise ValueError('EMA9限价1×ATR止损取整后无效')
+    return stop, atr, stamp
 
 
 def entry_risk_budget(requested, default):

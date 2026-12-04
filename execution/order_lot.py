@@ -458,14 +458,14 @@ class OrderManager:
             if ranking!='trend':
                 return {'ok':False,'reason':'TD榜已移除，仅支持趋势榜开仓'}
             policy = (signal_snapshot or {}).get(POLICY_KEY)
-            if policy is not None and (not valid_policy(policy) or not manual_entry or limit_type not in ('market','vwap_limit')):
+            if policy is not None and (not valid_policy(policy) or not manual_entry or limit_type not in ('market','vwap_limit','ema9_limit')):
                 return {'ok': False, 'reason': '候选预订单设置无效'}
             if policy is not None and self.candidate_protection_options is not None:
                 policy = self._effective_candidate_policy(policy)
                 if not valid_policy(policy):
                     return {'ok': False, 'reason': '候选保护设置未就绪'}
                 signal_snapshot[POLICY_KEY] = policy
-            ordinary_manual = (manual_entry and limit_type in ('market','vwap_limit')
+            ordinary_manual = (manual_entry and limit_type in ('market','vwap_limit','ema9_limit')
                 and not any((signal_snapshot or {}).get(key) for key in
                             ('strategy_id','opening_breakout_id','opening_vwap_signal_id')))
             if ordinary_manual and (signal_snapshot or {}).get('candidate_sort') == 'dc_breakout' and self.manual_entry_admission is None:
@@ -537,7 +537,7 @@ class OrderManager:
         # pipeline is recovering. The trusted admission callback still validates
         # this stock's reference again before the final broker call.
         manual_reference = (permission.get('evidence') or {}).get('entry_reference') or {}
-        recent_manual = (manual_entry and limit_type in ('market','vwap_limit')
+        recent_manual = (manual_entry and limit_type in ('market','vwap_limit','ema9_limit')
             and not (signal_snapshot or {}).get('strategy_id')
             and manual_reference.get('policy') == 'manual_recent_price_60s_v1'
             and manual_reference.get('ready') is True)
@@ -3285,7 +3285,7 @@ class OrderManager:
             # 保护单活跃 → 同一把锁内直接修改止损到成本
             return await self._update_trail_unlocked(lot, round(cost, 2))
 
-    async def cancel_lot(self, lot_id: str) -> Tuple[bool, str]:
+    async def cancel_lot(self, lot_id: str, *, cancel_reason: str = "") -> Tuple[bool, str]:
         """PENDING 撤入场并等待终态；部分成交转 ACTIVE，绝不撤成裸仓。"""
         lot = self._lots.get(lot_id)
         if lot is None:
@@ -3308,6 +3308,8 @@ class OrderManager:
             if not is_live:
                 lot.state = CANCELLED
                 lot.note = "已撤单（dry-run）"
+                if cancel_reason:
+                    lot.exit_reason = cancel_reason
                 lot.updated_at = time.time()
                 self._save()
                 return True, ""
@@ -3346,6 +3348,8 @@ class OrderManager:
                 return ok, message
             if lot.state == CANCELLED:
                 lot.note = "入场及无持仓 STOP 均已确认终态"
+                if cancel_reason:
+                    lot.exit_reason = cancel_reason
                 self._save()
                 return True, "已撤单"
             return False, lot.note or f"撤单后状态未收敛: {status}"

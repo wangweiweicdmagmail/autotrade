@@ -40,6 +40,12 @@ class LifecycleService:
         ibkr_ready = bool(self.context.gateway._connected) or not ibkr_required
         core_ready = bool(self.context.lifecycle._startup_state["core_ready"])
         browser_ready = bool(self.context.lifecycle._startup_state["browser_ready"])
+        layout = self.context.lifecycle._startup_state.get('display_layout') or {}
+        layout_error = self.context.lifecycle._startup_state.get('display_layout_error')
+        layout_detail = (' · 显示器布局未恢复：'+layout_error if layout_error else
+            ' · 单显示器，不移动窗口' if layout.get('status')=='single_display' else
+            ' · 部分显示器未连接，已保留未匹配窗口' if layout.get('status')=='partial' else
+            ' · 已按保存的三屏分配' if layout.get('status')=='ready' else '')
         stages = [
             {
                 "key": "core",
@@ -68,11 +74,12 @@ class LifecycleService:
             {
                 "key": "browser",
                 "label": "图表工作区",
-                "ready": browser_ready,
+                "ready": browser_ready and not bool(self.context.lifecycle._startup_state.get("split_error")),
+                "blocking": not bool(self.context.lifecycle._startup_state.get("split_error")),
                 "detail": (
-                    "auto_trade 八格 / auto_trade2 六格 / 控制台独立窗口已就绪"
+                    "auto_trade 八格 / auto_trade2 六格 / 控制台独立窗口已就绪" + layout_detail
                     if self.context.lifecycle._startup_state.get("split_ready")
-                    else "浏览器已打开；独立窗口未全部确认："
+                    else "工作区窗口未就绪："
                     + self.context.lifecycle._startup_state["split_error"]
                     if self.context.lifecycle._startup_state.get("split_error")
                     else "控制台与 TradingView 标签页已就绪"

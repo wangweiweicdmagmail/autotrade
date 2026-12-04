@@ -55,7 +55,7 @@ test('new board shares a complete minute and does not change original boards; un
  const record=rankingRecord(f);assert(record.context['NASDAQ:AAA'].premarket_position);assert(record.sortings.premarket_position);
 });
 test('UI hides ST switch, exposes the new three views and preserves the shared snapshot and physical slots',async()=>{
- assert.deepEqual(RHYTHM_SORT_OPTIONS.map(o=>o.value),['position','premarket_position','dc_breakout']);
+ assert.deepEqual(RHYTHM_SORT_OPTIONS.map(o=>o.value),['position','premarket_position','dc_breakout','opening_boundary','ema_vwap']);
  assert.equal(MarketRhythm.computed.sortOptions(),RHYTHM_SORT_OPTIONS);
  const excluded=Array.from({length:20},(_,i)=>({symbol:'NASDAQ:S'+i,reason:'premarket_no_bars'}));
  const ctx={rankingSort:'premarket_position',frame:{sortings:{premarket_position:{scoring:{excluded}}}},ticker:s=>s};
@@ -71,14 +71,14 @@ test('UI hides ST switch, exposes the new three views and preserves the shared s
 });
 test('ranking observer sends all calculations through PineTS and publishes the latest confirmed minute',()=>{
  let options;const seen=[];const rhythm=Object.fromEntries(['OpeningPosition','StConsistency','DcBreakout','PremarketPosition'].map(k=>['observe'+k,(s,r)=>seen.push([k,s,r])]));
- const observer=createRankingObservers({rhythm,clock:()=>OPEN+1200,makeLocal:o=>(options=o,{observe(){},reset(){},close(){}})});
+ const observer=createRankingObservers({rhythm,clock:()=>OPEN+1200,makeLocal:o=>(options=o,{observe(){},reset(){},close(){}}),makeFiveLocal:()=>({observe(){},reset(){},close(){}})});
  assert(options.indicatorKeys.includes('premarket_position'));
  options.onResult('NASDAQ:AAA',{outputs:Object.fromEntries(options.indicatorKeys.map(k=>[k,[{time:OPEN+1140,ready:1}]]))});
  assert.equal(seen.at(-1)[0],'PremarketPosition');assert.equal(seen.at(-1)[2].time,OPEN+1140);observer.close();
 });
 test('local historical replay exposes premarket source version without adding trade instructions',async()=>{
  const bars=candles(),as_of=bars.at(-1).time+60;
- const result=await replayRanking({datasets:{'NASDAQ:AAA':{metadata,bars,daily:[]}},as_of});
+ const result=await replayRanking({adaptiveRanking:false,datasets:{'NASDAQ:AAA':{metadata,bars,daily:[]}},as_of});
  assert.equal(result.sortings.premarket_position.ranks[0].premarket_position,(bars.at(-1).close-100)/10);
  assert.equal(result.premarket_indicator_source_sha256.length,64);
 });

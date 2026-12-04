@@ -84,7 +84,8 @@ async def cache_day(store,day,symbols,default_symbols,credentials_path,*,fetch=f
 def replay_inputs(store,day,at,symbols,default_symbols,*,market_session=None):
     market_session=stock_session(market_session)
     plan,start,end=day_bounds(day)
-    if not plan['regular_open']<at<=plan['regular_close'] or at%60:raise ValueError('榜单时间须为常规盘中的一分钟收盘确认时刻')
+    start = plan['regular_open'] - 19800 if market_session == 'extended' else plan['regular_open']
+    if not start < at <= plan['regular_close'] or at % 60:raise ValueError('榜单时间须为所选交易时段内的收盘确认时刻')
     datasets={};missing=[];sources={}
     for symbol in symbols:
         if symbol in default_symbols:continue  # Index observations are independent of stock ranking.
@@ -111,6 +112,8 @@ def replay_inputs(store,day,at,symbols,default_symbols,*,market_session=None):
 
 async def rank_at(store,day,time_et,symbols,default_symbols,*,market_session=None):
     at=int(datetime.strptime(day+' '+time_et,'%Y-%m-%d %H:%M').replace(tzinfo=ET).timestamp())
+    requested_at=at
+    at=at//300*300
     inputs=replay_inputs(store,day,at,symbols,default_symbols,market_session=market_session)
     root=Path(__file__).resolve().parents[1]
     proc=await asyncio.create_subprocess_exec('node',str(root/'service'/'replay_ranking.js'),
@@ -121,7 +124,7 @@ async def rank_at(store,day,time_et,symbols,default_symbols,*,market_session=Non
         if proc.returncode is None:proc.kill()
         await proc.wait();raise
     if proc.returncode:raise ValueError(err.decode(errors='replace')[-1000:])
-    result=json.loads(out);result.update(time_et=time_et,mode=inputs['mode'],sources=inputs['sources'],missing=inputs['missing'],database=str(store.path))
+    result=json.loads(out);result.update(requested_as_of=requested_at,requested_time_et=time_et,time_et=datetime.fromtimestamp(at,ET).strftime('%H:%M'),mode=inputs['mode'],sources=inputs['sources'],missing=inputs['missing'],database=str(store.path))
     result['complete']=result['complete'] and not inputs['missing']
     result['experiment_id']=digest(result)
     store.apply(envelope('definition',{'kind':'ranking_experiment','result':result}))

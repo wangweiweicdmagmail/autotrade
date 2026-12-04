@@ -7,7 +7,7 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import Depends, HTTPException, Request, Response
-from console.schemas import TvShowRequest, TvViewRequest, TvGridRequest, TvMarkerRequest, TvBindRequest
+from console.schemas import TvShowRequest, TvViewRequest, TvGridRequest, TvMarkerRequest, TvBindRequest, TvSignalHighlightRequest
 from console.dependencies import get_services, require_trader
 from fastapi import APIRouter
 
@@ -39,7 +39,7 @@ def download_tv_extension(request: Request) -> Response:
     with ZipFile(output, "w", ZIP_DEFLATED) as archive:
         archive.writestr("autotrade-tv/manifest.json", json.dumps(manifest, ensure_ascii=False))
         archive.writestr("autotrade-tv/defaults.json", json.dumps({"origin": origin}))
-        for name in ("console-bridge.js", "worker.js", "chart-grid.js", "popup.html", "popup.js", "presence.json", "README.md"):
+        for name in ("console-bridge.js", "worker.js", "chart-grid.js", "signal-highlights.js", "popup.html", "popup.js", "presence.json", "README.md"):
             archive.write(EXTENSION_DIR / name, f"autotrade-tv/{name}")
     return Response(output.getvalue(), media_type="application/zip", headers={
         "Content-Disposition": 'attachment; filename="autotrade-tv.zip"',
@@ -81,3 +81,10 @@ async def api_tv_entry_markers(req: TvMarkerRequest, request: Request,
                               trader: str = Depends(require_trader), *, services=Depends(get_services)) -> dict:
     return await services.desktop.api_tv_entry_markers(req, trader,
         origin=f"{request.url.scheme}://{request.url.netloc}")
+
+
+@router.post('/api/tv/signal-highlights')
+async def api_tv_signal_highlights(req: TvSignalHighlightRequest, request: Request,
+                                  trader: str = Depends(require_trader), *, services=Depends(get_services)):
+    return await services.desktop.api_tv_signal_highlights(req, trader,
+        origin=f'{request.url.scheme}://{request.url.netloc}')

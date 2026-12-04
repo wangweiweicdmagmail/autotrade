@@ -22,6 +22,7 @@ const { BETA, REFERENCES, createMarketRhythm, minuteSubscriptionOptions } = requ
 const { startIpoWatch } = require('./ipo_watch');
 const {STOCK_SESSION,MINUTE_HISTORY}=require('./market_session');
 const {createRankingObservers}=require('./ranking_observer');
+const {createEma9TouchAlerts}=require('./ema9_touch_alerts');
 const {createMinuteRepair}=require('./minute_repair');
 const {fetchChart}=require('./history_bars');
 
@@ -91,11 +92,14 @@ async function main() {
     });
     research.append('configuration',{symbols:args.symbols,series,market_session:marketSession,input_contract:'closed_minute_v1',derived_intervals:['5m','1d']});
     const {getDefinition}=require('./pinets_runtime');
-    research.append('definition',{models:[...definitions.map(d=>getDefinition(({ts:'trend',ss:'smart'})[d.key]||d.key)),getDefinition('opening_position'),getDefinition('st_consistency'),getDefinition('premarket_position')],
+    research.append('definition',{models:[...definitions.map(d=>getDefinition(({ts:'trend',ss:'smart'})[d.key]||d.key)),getDefinition('opening_position'),getDefinition('st_consistency'),getDefinition('premarket_position'),getDefinition('ema9_touch')],
       registry:JSON.parse(fs.readFileSync(path.join(__dirname,'pine_strategies.json'),'utf8')),
       dependency_lock:fs.readFileSync(path.join(__dirname,'..','package-lock.json'),'utf8'),
       scoring_source:fs.readFileSync(path.join(__dirname,'rhythm_score.js'),'utf8'),
       premarket_scoring_source:fs.readFileSync(path.join(__dirname,'premarket_position.js'),'utf8'),
+      boundary_scoring_source:fs.readFileSync(path.join(__dirname,'opening_boundary.js'),'utf8'),
+      session_range_scoring_source:fs.readFileSync(path.join(__dirname,'session_range_ranking.js'),'utf8'),
+      ema_vwap_scoring_source:fs.readFileSync(path.join(__dirname,'ema_vwap_ranking.js'),'utf8'),
       perception_source:fs.readFileSync(path.join(__dirname,'market_rhythm.js'),'utf8')});
     }catch(error){console.error('[research-archive] 版本记录失败:',error.message);}
   }
@@ -110,7 +114,7 @@ async function main() {
   }
   const rhythm = args['rhythm-cache'] ? createMarketRhythm({
     symbols: args.symbols.filter(symbol => !defaultSessionSymbols.has(symbol) || BETA.includes(symbol)),
-    cachePath: args['rhythm-cache'],marketSession,onFrame:frame=>research.ranking(frame),
+    cachePath: args['rhythm-cache'],marketSession,adaptiveRanking:true,onFrame:frame=>research.ranking(frame),
     onError:({symbol,message})=>console.error(`[market-rhythm/${symbol}] calculation_error: ${message}`),
   }) : null;
   let rhythmErrorAt = 0;
@@ -138,15 +142,19 @@ async function main() {
   const tickTransport=createTickTransport({output:process.stdout,
     acknowledged:process.env?.AUTOTRADE_TICK_ACK==='1',
     onError:error=>console.error('[tick-transport]',error.message)});
-  let demandQuotes=null;
+  let demandQuotes=null,ema9TouchAlerts=null;
+  const pendingTouchControls=[];
   const pendingQuoteControls=[];
   if(process.env?.AUTOTRADE_TICK_ACK==='1'){
     const control=require('node:readline').createInterface({input:process.stdin});
     control.on('line',line=>{
-      if(line.length>1024)return;
+      if(line.length>8192)return;
       try{const message=JSON.parse(line);if(message.type==='quote_lease'){
         if(demandQuotes)demandQuotes.request(message);
         else if(pendingQuoteControls.length<512)pendingQuoteControls.push(message);
+      }else if(message.type==='ema9_touch_watch'){
+        if(ema9TouchAlerts)ema9TouchAlerts.request(message);
+        else if(pendingTouchControls.length<64)pendingTouchControls.push(message);
       }else tickTransport.acknowledge(message);}catch(_){}
     });
   }
@@ -162,7 +170,7 @@ async function main() {
   });
   // Ranking observers consume only closed candles up to the cash-session
   // cutoff. Realtime VWAP strategy output above keeps its original input.
-  const rankingLocal = rhythm ? createRankingObservers({rhythm,
+  const rankingLocal = rhythm ? createRankingObservers({rhythm,adaptiveRanking:true,
     onError(symbol,key,error){
       const id=symbol+'/'+key,now=Date.now();
       if(now-(localErrors.get(id)||0)<30000)return;
@@ -194,6 +202,13 @@ async function main() {
 
   const state = {};
   const entries = {};   // symbol -> K线会话、本地计算上下文和重建状态
+  ema9TouchAlerts=createEma9TouchAlerts({symbols:args.symbols,
+    read(symbol){const entry=entries[symbol];if(!entry?.ema9TouchContext||!entry.chart.periods.length)return null;
+      return {...entry.ema9TouchContext,current:candle(entry.chart.periods[0]),infos:entry.chart.infos,receivedAt:entry.minuteReceivedAt};},
+    emit:message=>process.stdout.write(JSON.stringify(message)+'\n'),
+    onError:(symbol,key,error)=>console.error(`[${symbol}] ema9_touch_error: ${error}`)});
+  for(const command of pendingTouchControls)ema9TouchAlerts.request(command);
+  pendingTouchControls.length=0;
   const minuteRepair=createMinuteRepair({
     cachePath:args['rhythm-cache']?args['rhythm-cache']+'.minute-repair.json':null,
     fetch:(symbol,options)=>fetchChart(client,symbol,options),
@@ -248,18 +263,23 @@ async function main() {
       createdAt:Date.now(),rebuilds,rebuilding:false,gaveUp:false,anchors:[],daily:[]};
     const updatePrices=createPriceUpdater(closedAtrSma10);
     local.reset(symbol);minuteLocal.reset(symbol);rankingLocal?.reset(symbol);minuteRepair.reset(symbol);
-    quoteViews.delete(symbol);priceEvents.reset(symbol);
+    quoteViews.delete(symbol);priceEvents.reset(symbol);ema9TouchAlerts?.reset(symbol);
     const processMinutes=()=>{
       if(entries[symbol]!==entry||entry.gaveUp||!chart.periods.length)return;
       const now=Date.now()/1000;
       const liveRows=chart.periods.slice(0,MINUTE_HISTORY).reverse().map(candle);
       const signature=JSON.stringify([liveRows.filter(b=>b.time+60<=now),entry.anchors.map(b=>b.time)]);
-      if(signature===entry.minuteKey)return;
+      if(signature===entry.minuteKey){
+        if(entry.ema9TouchContext)entry.ema9TouchContext.sourceMinute=liveRows.at(-1)?.time;
+        ema9TouchAlerts?.observe(symbol);return;
+      }
       const rows=requestedSession==='default'?liveRows:minuteRepair.observe(symbol,liveRows,chart.infos,requestedSession);
       const view=buildMinuteView(rows,now,{session:requestedSession,anchors:entry.anchors,timezone:chart.infos.timezone});
       if(view.minutes.length<2||!view.five.length)return;
       entry.minuteKey=signature;entry.confirmedThrough=view.watermark;
       entry.daily=view.daily;entry.dailyCoverage=view.coverage;
+      entry.ema9TouchContext={five:view.five,minutes:view.minutes.slice(-5),sourceMinute:liveRows.at(-1)?.time};
+      ema9TouchAlerts?.observe(symbol);
       if(args['research-spool']){
         const reference={symbol,daily:view.daily.map((b,i)=>i===view.daily.length-1?{time:b.time}:b),
           session_anchors:entry.anchors,daily_coverage:view.coverage,input_contract:'closed_minute_v1'};
@@ -314,6 +334,7 @@ async function main() {
         entry.minutePriceKey=priceKey;
         process.stdout.write(JSON.stringify({type:'minute_price',contract:1,symbol,source:'tv_1m_update',
           ...current,observed_at:entry.minuteReceivedAt})+'\n');
+        ema9TouchAlerts?.observe(symbol);
       }
       clearTimeout(entry.retryTimer);
       // Only a new closed minute / historical revision reaches processMinutes.

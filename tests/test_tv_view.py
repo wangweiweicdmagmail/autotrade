@@ -49,7 +49,7 @@ def test_extension_download_preconfigures_the_clients_console(console_app):
     assert response.headers["cache-control"] == "no-store"
     with ZipFile(io.BytesIO(response.content)) as archive:
         assert set(archive.namelist()) == {f"autotrade-tv/{name}" for name in (
-            "manifest.json", "defaults.json", "presence.json", "worker.js", "chart-grid.js",
+            "manifest.json", "defaults.json", "presence.json", "worker.js", "chart-grid.js", "signal-highlights.js",
             "console-bridge.js", "popup.html", "popup.js", "README.md",
         )}
         manifest = json.loads(archive.read("autotrade-tv/manifest.json"))

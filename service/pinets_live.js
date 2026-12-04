@@ -17,7 +17,7 @@ function candle(row) {
 
 function createLocalIndicators({ onError = () => {}, onReady = () => {}, onResult = () => {},
   intervalSeconds = 300, barLimit = BAR_LIMIT, minBars = MIN_BARS,
-  indicatorKeys = null, historyTail = null,
+  indicatorKeys = null, historyTail = null, refreshMs = REFRESH_MS,
   workers = Math.min(8, Math.max(1, os.availableParallelism() - 2)),
   makeWorker = () => new Worker(path.join(__dirname, 'pinets_live_worker.js')) } = {}) {
   const states = new Map();
@@ -94,7 +94,7 @@ function createLocalIndicators({ onError = () => {}, onReady = () => {}, onResul
       pending.delete(candidate.symbol);
       const { state } = candidate;
       state.busy = true;
-      state.nextAt = now + REFRESH_MS;
+      state.nextAt = now + refreshMs;
       slot.job = candidate;
       const missing = indicatorKeys ? indicatorKeys.some(key => !state.history[key]) : intervalSeconds === 60 ? !state.history.vwap_pullback || !state.history.opening_position || !state.history.st_consistency || !state.history.dc_breakout :
         !state.history.e9 || !state.history.trend || (candidate.dataset.daily.length > 0 && !state.history.attack);

@@ -6,10 +6,11 @@ const PREMARKET_SCORE_CONTRACT=Object.freeze({model:'premarket_midpoint_position
  normalization:'(close-(premarket_high+premarket_low)/2)/((premarket_high-premarket_low)/2)',
  sort:'abs_position_desc_then_symbol',score_unit:'premarket_half_width',views:Object.freeze(['mixed','long','short'])});
 const UNAVAILABLE=Object.freeze({'-1':'premarket_no_bars','-2':'premarket_zero_width','-3':'premarket_history_truncated'});
-function scorePremarketPosition(row,output,asOf){
+function scorePremarketPosition(row,output,asOf,{allowPremarket=false}={}){
  const p=row?.points?.at(-1),scope=p&&stockSession(p[0],'regular');
  const pending=reason=>({ready:false,reason});
- if(!p||p[0]+60!==asOf||!scope.regular||row.issue)return pending('premarket_minute_pending');
+ const validSession=scope&&(scope.regular||allowPremarket&&scope.minute>=240&&scope.minute<570&&stockSession(p[0],'extended').active);
+ if(!p||p[0]+60!==asOf||!validSession||row.issue)return pending('premarket_minute_pending');
  if(!output||output.time!==p[0])return pending('premarket_position_pinets_pending');
  const {high,low,width,midpoint,position,bars,status,history_ready:history}=output;
  if(output.start!==scope.opening-330*60||output.end!==scope.opening

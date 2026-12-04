@@ -5,12 +5,13 @@ const path = require('node:path');
 const { loadPineModels, outputFromPeriod } = require('./pine_models');
 
 const versions = {
-  premarket_position: '1.0',
+  ema9_touch: '1.0', premarket_position: '1.1',
   e9: '13.0', e9pb: '1.1', e20: '1.1', e7v2: '3.1', golden: '1.1', trend: '28.0', fvg: '7.0',
   smart: '1.0', attack: '18.1', vwap_pullback: '1.3', opening_position: '2.0', st_consistency: '1.0', dc_breakout: '2.0',
 };
-const sourceFiles = { premarket_position: 'premarket-range-position.pine', dc_breakout: 'dc-breakout-count-1m.pine', st_consistency: 'st-direction-count-1m.pine', e9pb: 'ema9-pullback-2atr.pine', opening_position: 'opening-range-position.pine', golden: 'large-candle-retracement.pine', vwap_pullback: 'vwap-outer-pullback-1m.pine' };
+const sourceFiles = { ema9_touch:'ema9-touch-alert.pine', premarket_position: 'premarket-range-position.pine', dc_breakout: 'dc-breakout-count-1m.pine', st_consistency: 'st-direction-count-1m.pine', e9pb: 'ema9-pullback-2atr.pine', opening_position: 'opening-range-position.pine', golden: 'large-candle-retracement.pine', vwap_pullback: 'vwap-outer-pullback-1m.pine' };
 const supplementalPlots = {
+  ema9_touch:{ema9:'EMA_9',touch:'Touch_EMA9',reference_direction:'Reference_Direction',price:'Touch_Price'},
   premarket_position: {position:'Premarket_Position',high:'Premarket_High',low:'Premarket_Low',midpoint:'Premarket_Midpoint',
     width:'Premarket_Width',bars:'Premarket_Bars',start:'Premarket_Start',end:'Premarket_End',history_ready:'Premarket_History_Ready',
     status:'Premarket_Status',ready:'Range_Ready',direction:'Position_Direction',entry_signal:'Entry_Signal',execution_direction:'Direction',

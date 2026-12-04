@@ -152,6 +152,8 @@ class ResearchStore:
         elif kind == 'ranking':
             c, scoring = payload['coverage'], payload['scoring']
             session = payload.get('ranking_session') or {}
+            if scoring.get('model') == 'session_range_midpoint_v8' and (payload['as_of'] % 300 or scoring.get('publication_seconds') != 300 or (payload.get('ranking_cycle') or {}).get('publication_seconds') != 300):
+                raise ValueError('区间榜归档必须是五分钟收盘批次')
             premarket = session.get('phase') == 'premarket'
             regular_complete = c['aligned'] == c['total'] and not c['missing'] and not scoring['pending']
             if premarket:

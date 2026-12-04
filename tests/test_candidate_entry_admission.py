@@ -90,6 +90,7 @@ def test_production_policy_reads_the_confirmed_cache_and_expires_without_rewriti
              'scoring':{'model':'opening15_midpoint_v7','version':7,'stock_session':'regular','pending':[],'ready':1,'eligible':1},
              'ranks':[{**r,'opening_position':r.get('opening_position',2)} for r in data['ranks']],'series':{SYM:row,**{r['symbol']:r for r in beta_tracks()}},'coverage':{'total':3,'aligned':3,'missing':[]}}
         app.research._market_rhythm.market_session="regular"  # Explicit historical-session fixture.
+        app.research._market_rhythm.adaptive_required=False  # Exercise the historical v7 compatibility reader.
         app.research._market_rhythm.expected_symbols={SYM,*BETA_SYMBOLS}
         raw['ranks'][0].update(opening_position=2,score=88,score_parts={'vwap':28,'slope':40,'classification':20},
                                classification_rate=1,classification_samples=15,ema9_slope_atr=.5)
@@ -113,6 +114,7 @@ def test_pending_scoring_batch_cannot_grant_new_entry_from_a_partial_top_ten(tmp
              'scoring':{'model':'opening15_midpoint_v7','version':7,'stock_session':'regular','pending':[{'symbol':'NASDAQ:MSFT'}],'ready':1,'eligible':2},
              'ranks':[{**r,'opening_position':r.get('opening_position',2)} for r in data['ranks']],'series':{SYM:row,**{r['symbol']:r for r in beta_tracks()}},'coverage':{'total':3,'aligned':3,'missing':[]}}
         app.research._market_rhythm.market_session="regular"  # Explicit historical-session fixture.
+        app.research._market_rhythm.adaptive_required=False  # Exercise the historical v7 compatibility reader.
         app.research._market_rhythm.expected_symbols={SYM,*BETA_SYMBOLS}
         (tmp_path/'market_rhythm.json').write_text(json.dumps(raw));app.collector._snapshot=market()
         assert not app.order_mgr.entry_admission(SYM,'long',NOW)['ok']

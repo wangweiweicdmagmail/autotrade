@@ -18,6 +18,7 @@ class DesktopService:
         self._tv_bindings_path = context.paths.data_dir / 'tv_chart_bindings.json'
         self._tv_bindings = {}
         self._tv_binding_error = ''
+        self._display_layout_path = context.paths.data_dir / 'browser_workspace_layout.json'
         try:
             if self._tv_bindings_path.exists():
                 saved=json.loads(self._tv_bindings_path.read_text())
@@ -126,6 +127,33 @@ class DesktopService:
             return {"ok": False, "reason": "TV图表响应超时，请切到TV确认后点同步重试"}
         except Exception as error:
             return {"ok": False, "reason": str(error)}
+
+    async def api_tv_signal_highlights(self, req, trader=None, *, origin):
+        if trader != 'master':
+            raise HTTPException(403, '请使用本机Chrome扩展高亮自己的图表')
+        from engine.ema9_touch_feed import watch_owner
+        feed = getattr(self.context.collector, 'ema9_touches', None)
+        if feed is None:
+            raise HTTPException(409, 'EMA9提醒尚未加载')
+        # Source events always come from the server, not arbitrary client payloads.
+        events = feed.active_events(watch_owner(trader, req.client_id))
+        source = (Path(__file__).resolve().parents[2] / 'extensions/autotrade-tv/signal-highlights.js').read_text()
+        async def apply(layout):
+            try:
+                async with asyncio.timeout(7):
+                    async with self._chart_scope(origin, req.source_token, layout=layout) as (tv, address):
+                        script = '(()=>{' + source + '\nreturn highlightTradingViewSignals(' + json.dumps(events) + ',' + json.dumps(address) + ');})()'
+                        result = await asyncio.wait_for(tv.evaluate(script), timeout=4)
+                        if not isinstance(result, dict):
+                            raise ValueError('TV未返回高亮状态')
+                        return {'layout': layout, **result}
+            except Exception as error:
+                return {'layout': layout, 'ok': False, 'reason': str(error) or 'TV提醒响应超时'}
+        results = await asyncio.gather(*(apply(layout) for layout in ('candidates', 'focus')))
+        shown = sorted({s for row in results for s in row.get('highlighted', [])})
+        return {'ok': all(r.get('ok') for r in results), 'highlighted': shown,
+                'missing': sorted({e['symbol'] for e in events} - set(shown)), 'layouts': results,
+                'reason': '；'.join(r.get('reason') or 'TV提醒未确认' for r in results if not r.get('ok'))}
 
     async def _tv_startup_check(self) -> None:
         """启动首要任务：TV 数据源就绪检查，正常/异常都给出提示确认（一次性）。
@@ -461,6 +489,21 @@ class DesktopService:
             source = targets[self._CONSOLE_URL]
             updated = {source: {'chart_id': targets[self._TV_CHART_URL], 'address': self._TV_CHART_URL}}
             self._save_tv_bindings(updated)
+            try:
+                from controller.display_workspace import restore_layout
+                async with asyncio.timeout(10):
+                    report = await restore_layout(config.CDP_HTTP_ENDPOINT,
+                        {'console': self._CONSOLE_URL, 'eight': self._TV_CHART_URL, 'focus': self._TV_FOCUS_CHART_URL},
+                        self._display_layout_path, targets=targets)
+                self.context.lifecycle._startup_state['display_layout'] = report
+                self.context.lifecycle._startup_state['display_layout_error'] = ''
+                if report['status'] != 'not_configured':
+                    logger.info('工作区显示器布局: %s，移动 %s，缺少 %s', report['status'],report.get('moved',[]),report.get('missing',[]))
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.context.lifecycle._startup_state['display_layout_error'] = str(error).strip() or type(error).__name__
+                logger.warning('显示器布局未恢复，独立窗口保留: %s', error)
             self.context.lifecycle._startup_state['split_ready'] = True
             self.context.lifecycle._startup_state['split_error'] = ''
         except asyncio.CancelledError:

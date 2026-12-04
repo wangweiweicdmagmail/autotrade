@@ -19,9 +19,14 @@ function rankingSession(time){
  return {...scope,regular:regularRankingScope(scope),close:scope.opening+(d.closeMinute-570)*60,
   calendar_version:calendar.version,schedule_verified:d.known};
 }
-function rankingInput(rows,now){
+function rankingInput(rows,now,{publicationSeconds=60,includePremarket=false}={}){
  const closed=rows.filter(b=>Number.isFinite(b.time)&&b.time+60<=now);
- const last=closed.findLast(b=>rankingSession(b.time).regular);
- return last?closed.filter(b=>b.time<=last.time):[];
+ const allowed=b=>{const s=rankingSession(b.time);return s.regular||includePremarket&&!rankingDay(s.day).closed
+   &&stockSession(b.time,'extended').active&&s.minute<570;};
+ const last=closed.findLast(allowed);
+ if(!last)return [];
+ const cutoff=Math.floor((last.time+60)/publicationSeconds)*publicationSeconds;
+ const selected=closed.filter(b=>b.time+60<=cutoff),tail=selected.findLast(allowed);
+ return tail?selected.filter(b=>b.time<=tail.time):[];
 }
 module.exports={rankingDay,rankingSession,regularRankingScope,rankingInput};

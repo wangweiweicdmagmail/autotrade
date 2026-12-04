@@ -35,7 +35,7 @@ def main(argv=None):
     p = commands.add_parser('backfill');p.add_argument('--day',required=True);p.add_argument('--credentials',type=Path,required=True);p.add_argument('--max-requests',type=int,default=4)
     p = commands.add_parser('cache-ranking-day');p.add_argument('--day',required=True);p.add_argument('--credentials',type=Path,required=True);p.add_argument('--concurrency',type=int,default=3)
     p.add_argument('--session',choices=['regular','extended'])
-    p = commands.add_parser('rank-at');p.add_argument('--day',required=True);p.add_argument('--at',required=True,help='美东收盘确认时刻 HH:MM')
+    p = commands.add_parser('rank-at');p.add_argument('--day',required=True);p.add_argument('--at',required=True,help='美东时刻 HH:MM；使用此前最近五分钟收盘榜单')
     p.add_argument('--session',choices=['regular','extended'])
     p = commands.add_parser('backup');p.add_argument('--to',type=Path,required=True)
     args = parser.parse_args(argv)

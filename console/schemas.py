@@ -6,6 +6,15 @@ from typing import List, Literal
 from typing import Optional
 
 
+class Ema9TouchWatchRequest(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=64)
+    symbols: List[str] = Field(default_factory=list, max_items=32)
+    ttl: conint(strict=True, ge=0, le=60) = 30
+
+    class Config:
+        extra = 'forbid'
+
+
 class QuoteLeaseRequest(BaseModel):
     symbol: str = Field(..., min_length=1, max_length=80)
     owner: str = Field('manual', min_length=1, max_length=64)
@@ -67,7 +76,7 @@ class LimitStopOrderRequest(BaseModel):
     manual_stop_mode: Literal["atr_1", "atr_2", "vwap_sigma"] = "atr_2"
     candidate_ranking: Literal["trend"] = "trend"
     candidate_view: Literal["mixed", "long", "short"] = "mixed"
-    candidate_sort: Literal["position", "st_consistency", "dc_breakout", "premarket_position"] = "position"
+    candidate_sort: Literal["position", "st_consistency", "dc_breakout", "premarket_position", "opening_boundary", "ema_vwap"] = "position"
     vwap_limit_level: Literal["vwap", "upper", "lower"] = "vwap"
     range_direction_confirmed: bool = False
     entry_mode: Literal["default", "rhythm_atr", "rhythm_sigma"] = "default"
@@ -193,6 +202,13 @@ class TvGridRequest(BaseModel):
 
 class TvMarkerRequest(BaseModel):
     source_token: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class TvSignalHighlightRequest(TvMarkerRequest):
+    client_id: str = Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+
+    class Config:
+        extra = 'forbid'
 
 
 class TvBindRequest(TvMarkerRequest):
