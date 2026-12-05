@@ -202,6 +202,9 @@
 
 .rhythm-rank-dc .rhythm-rank-name>.rhythm-rank-td { grid-row:1; }
 .rhythm-rank-dc .rhythm-rank-name>small { grid-column:1 / -1; font-size:11px; }
+.rhythm-rank-ema .rhythm-rank-name>.rhythm-rank-td { grid-row:1; }
+.rhythm-rank-ema .rhythm-rank-name>small { grid-column:1 / -1; font-size:11px; }
+.rhythm-rank-ema .rhythm-rank-name>.rhythm-rank-ema-count { grid-row:3; }
 
 .rhythm-exclusion-status { color: #e8b56a; background: rgba(232,181,106,.07); white-space: normal; line-height: 1.5; overflow-wrap: anywhere; }
 .rhythm-data-notes { flex:none; margin:0 4px 4px; border-top:1px solid var(--panel-border); font-size:11px; }

@@ -69,7 +69,7 @@ def test_dc_manual_http_uses_dc_as_advice_and_preserves_stop_and_source(manual_m
     req=LimitStopOrderRequest(symbol=SYM,side='short',limit_type='market',entry_mode='rhythm_atr',candidate_sort='dc_breakout',limit_px=1,stop_px=1)
     assert run(c.app.trading.api_place_limit_stop(req))['ok']
     sent=c.place.await_args.kwargs
-    assert sent['side']=='short' and sent['stop_px']==104 and sent['entry_order_type']=='MKT'
+    assert sent['side']=='short' and sent['stop_px']==102 and sent['entry_order_type']=='MKT'
     assert sent['signal_snapshot']['candidate_sort']=='dc_breakout'
     proof=sent['signal_snapshot']['candidate_admission']
     assert proof['entry_policy']=='manual_user_side_v1' and proof['recommended_side']=='short'

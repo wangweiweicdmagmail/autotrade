@@ -144,6 +144,10 @@ class StrategyRuntime:
         self.last_bars[key] = bar.open_time
 
     async def step(self, market, now_hm, *, trading, stale=False):
+        for engine in self.service.engines():
+            publish = getattr(engine, 'publish_entry_results', None)
+            if publish:
+                publish()
         if not market or (trading and stale):
             return
         engines = self.service.engines()

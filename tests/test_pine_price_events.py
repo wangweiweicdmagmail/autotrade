@@ -253,3 +253,59 @@ await done;await pool.close();process.stdout.write(JSON.stringify(events));})().
         assert quotes and set(quotes)=={100+direction*.8}
         assert c.latest()[SYMBOL]['bar']['close']==105
     run(scenario())
+
+
+@pytest.mark.parametrize('direction',[1,-1])
+def test_predicted_next_plan_quote_touch_reaches_mkt_and_keeps_atr_stop(tmp_path,monkeypatch,direction):
+    script=r'''
+const {createMinuteIndicators}=require('./service/minute_indicators');
+const {createQuotePriceEvents}=require('./service/quote_execution');
+const input=JSON.parse(require('node:fs').readFileSync(0,'utf8')),events=[];
+const bars=Array.from({length:45},(_,i)=>({time:input.bar-(45-i)*300,open:100,high:101,low:99,close:100,volume:100}));
+bars[44]={...bars[44],close:100+input.direction,high:102,low:98};
+const infos={timezone:'America/New_York',minmov:1,pricescale:100,subsession_id:'regular'};
+let finish;const done=new Promise(resolve=>finish=resolve);
+const adapter=createMinuteIndicators({workers:1,minBars:10,indicatorKeys:['e9pb'],onResult:finish,
+ onError:(_s,_k,error)=>{console.error(error);process.exit(1);}});
+(async()=>{try{
+ adapter.observe(input.symbol,[...bars].reverse(),infos,{bar:bars.at(-1),bar_c:bars.at(-2),confirmed_through:input.bar});
+ await done;
+ const bar={time:input.bar,open:101,high:102,low:98,close:101,volume:1};
+ const view=adapter.snapshot(input.symbol,{bar,bar_c:bars.at(-1),calculation_bar:bars.at(-1),confirmed_through:input.bar});
+ const plan=view.outputs.e9pb[0],row={bar,bar_c:bars.at(-1),e9pb:plan},target=plan.quote_touch_price;
+ const stream=createQuotePriceEvents(e=>{if(e.model==='ema9_pullback')events.push(e);});
+ const session={requested:'regular',resolved:'regular',accepted:true};let previous=null;
+ for(const [i,price]of [target+input.direction*.3,target-input.direction*.02,target+input.direction*.3].entries()){
+  const q={price:Math.round(price*100)/100,price_time:input.now+(i+1)*.01,observed_at:input.now+(i+1)*.01};
+  stream.observe(input.symbol,row,q,previous,session);previous=q;
+ }
+ process.stdout.write(JSON.stringify({events,plan}));
+}finally{await adapter.close();}})().catch(error=>{console.error(error);process.exit(1);});
+'''
+    result=subprocess.run(['node','-e',script],input=json.dumps(dict(now=NOW,bar=BAR,symbol=SYMBOL,direction=direction)),
+        text=True,capture_output=True,timeout=10,cwd=Path(__file__).resolve().parents[1])
+    assert result.returncode==0,result.stderr
+    data=json.loads(result.stdout);events,plan=data['events'],data['plan']
+    assert plan['quote_touch_price']==pytest.approx(100+direction*4/9)
+    assert plan['quote_prediction_base']==pytest.approx(100+direction*2/9)
+    assert plan['quote_prediction_previous']==pytest.approx(100)
+    manager,gateway=manager_at(tmp_path)
+    async def scenario():
+        clock,c,s,r,b,records=make_runtime(monkeypatch,LiveBroker(manager),direction)
+        s.engines()[0].get_instance(SYMBOL).started_at=NOW+.005
+        clock.now=NOW+.1
+        for e in events:assert c.price_events.accept(e)
+        await drain(r)
+        assert len(gateway.calls)==1 and gateway.calls[0][0]=='MKT'
+        lot=manager.list_lots()[0];trigger=next(e for e in events if e.get('sequence')==2)
+        assert lot['stop_px']==trigger['output']['long_stop' if direction==1 else 'short_stop']
+        assert abs(trigger['output']['entry_price']-lot['stop_px'])==pytest.approx(
+            plan['entry_price']-plan['long_stop'] if direction==1 else plan['short_stop']-plan['entry_price'])
+        saved=lot['signal_snapshot']['entry_event']
+        assert saved['output']['quote_touch_price']==plan['quote_touch_price']
+        assert saved['output']['quote_prediction_factor']==1
+        assert saved['calculation']['source_version']=='2.1'
+        assert saved['output']['quote_prediction_base']==plan['quote_prediction_base']
+        assert lot['qty']*abs(lot['avg_fill']-lot['stop_px'])<=1000
+        assert any(name=='pine_price_trigger' for name,_ in records)
+    run(scenario())

@@ -9,7 +9,7 @@ function highlightTradingViewSignals(signals, address) {
     return {ok:false,reason:'EMA9图表提醒事件无效'};
   }
   let state=window.__autotradeSignalHighlights;
-  if (state && (state.version!==1 || state.renderRevision!==4 || state.address!==address)) {state.close?.();state=null;}
+  if (state && (state.version!==1 || state.renderRevision!==5 || state.address!==address)) {state.close?.();state=null;}
   if (!state) {
     const records=new Map();let wanted=[],timer=null,deadline=null,style=null,listening=false;
     const read=w=>{
@@ -48,7 +48,7 @@ function highlightTradingViewSignals(signals, address) {
             border:'2px solid #ffd43b',boxSizing:'border-box',borderRadius:'4px'});
           glow.className='autotrade-ema9-signal-glow';
           Object.assign(glow.style,{position:'absolute',inset:'0',background:'#ffd43b',pointerEvents:'none',
-            animation:'autotradeEma9SignalPulse 1.2s steps(1,end) infinite'});
+            animation:'autotradeEma9SignalPulse 6s ease-in-out infinite'});
           Object.assign(badge.style,{position:'absolute',bottom:'54px',right:'66px',padding:'8px 12px',
             maxWidth:'calc(100% - 78px)',background:'rgba(70,49,6,.94)',border:'1px solid #ffd43b',
             borderRadius:'6px',color:'#fff0a3',font:'bold 18px -apple-system,sans-serif',pointerEvents:'none',
@@ -64,11 +64,11 @@ function highlightTradingViewSignals(signals, address) {
       if(!wanted.length)stop();
       return {ok:true,highlighted:[...shown],missing:wanted.filter(s=>!shown.has(s.symbol)).map(s=>s.symbol)};
     }
-    state={version:1,renderRevision:4,address,
+    state={version:1,renderRevision:5,address,
       update(rows){
         wanted=rows.filter(s=>s.bar_time<=Date.now()/1000&&Date.now()/1000<s.bar_time+300).map(s=>({...s}));
         if(wanted.length){
-          if(!style){style=document.createElement('style');style.textContent='@keyframes autotradeEma9SignalPulse{0%,100%{opacity:.025}50%{opacity:.25}} @media(prefers-reduced-motion:reduce){.autotrade-ema9-signal-glow{animation:none!important;opacity:.07!important}}';document.head.append(style);}
+          if(!style){style=document.createElement('style');style.textContent='@keyframes autotradeEma9SignalPulse{0%,100%{opacity:.012}50%{opacity:.06}} @media(prefers-reduced-motion:reduce){.autotrade-ema9-signal-glow{animation:none!important;opacity:.025!important}}';document.head.append(style);}
           if(timer===null)timer=setInterval(reconcile,250);
           if(deadline!==null)clearTimeout(deadline);
           deadline=setTimeout(reconcile,Math.max(1,Math.min(...wanted.map(s=>(s.bar_time+300)*1000))-Date.now()+1));

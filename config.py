@@ -159,7 +159,7 @@ EXECUTION_ENABLED = _os.environ.get("EXECUTION_ENABLED", "0") == "1"
 RISK_PER_TRADE_PCT = 0.001        # 0.1% 账户净值
 OPENING_15M_ENTRY_ENABLED = True   # 允许09:30–09:45按原行情／策略／风控条件新开仓
 RISK_PER_TRADE_USD = 800.0        # 新订单计划风险预算；已有订单与运行实例不重设
-MANUAL_STOP_ATR_MULT = 2.0        # 普通手动ATR止损默认倍数，且至少在当前5分钟K线外
+MANUAL_STOP_ATR_MULT = 1.0        # 普通手动ATR止损默认倍数，且至少在当前5分钟K线外
 RISK_MAX_SYMBOL_POSITION_PCT = 140.0  # 保留兼容标识：单笔名义仓位上限，同股累计不设比例上限
 RISK_MAX_ORDER_QTY = 100000       # 单笔最大股数硬顶（仅极端兜底，不再干扰以损定量）
 RISK_MAX_OPEN_POSITIONS = 0       # 最大同时持仓数；0 = 不限制（2026-10-22 用户要求取消三笔上限）

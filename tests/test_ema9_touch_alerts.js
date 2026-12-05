@@ -97,6 +97,7 @@ function ui(globals={}){let options;
 }
 test('UI shows and speaks each watched touch once, filters signal kinds, and only opens the existing manual card',()=>{
  const {ctx,options,spoken,toasts,opened}=ui();
+ ctx.manualEntryPaused=false; // Retained card contract; the paused production UI is tested separately.
  const row={id:'ema9:'+S+':'+T,symbol:S,bar_time:T,observed_at:T+149,delivered_at:T+150,ema9:100,price:100.1,direction:1,audiences:['alice']};
  ctx.acceptEma9Touches({version:1,events:[row]},T+150);ctx.acceptEma9Touches({version:1,events:[row]},T+150);
  assert.equal(spoken.length,1);assert.equal(toasts.length,1);

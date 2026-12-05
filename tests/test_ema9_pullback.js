@@ -11,7 +11,7 @@ const frame = (bars, pricescale=100) => ({symbol:'NASDAQ:QQQ', bars,
 const calculate = inputs => createCalculator(getDefinition('e9pb'), {version, inputs});
 const bar = changes => ({...base.at(-1), ...changes});
 
-test('EMA9 pullback publishes two Pine plans, actual EMA9 and current ATR14 times two', async () => {
+test('EMA8 pullback publishes two Pine plans, preserves reference EMA9 and ATR14 times two', async () => {
   for (const side of [1, -1]) {
     const current = bar({open:100, close:100-side, high:side===1?101:102, low:side===1?98:99});
     const row = (await calculate({displaySide:side===1?'Long':'Short'})(frame([...base.slice(0,-1),current]))).at(-1);
@@ -82,7 +82,7 @@ test('start and backtest UI carry the selected direction through preview and sub
     fetch:async (url,request)=>{
       const body=JSON.parse(request.body);requests.push({url,body});
       return {ok:true,json:async()=>url.endsWith('/preview')?
-        {model:'EMA9回踩 · 2ATR',symbols:[symbol],directions:{[symbol]:body.params.direction},risk:body.params.initial_risk_usd,
+        {model:'EMA8',symbols:[symbol],directions:{[symbol]:body.params.direction},risk:body.params.initial_risk_usd,
           quote_readiness:{version:1,state:'ready',rows:[{symbol,price:102.25,price_time:1800000000}]}}:
         {started:[symbol],skipped:[],done:true}};
     },

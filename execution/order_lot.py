@@ -1564,6 +1564,10 @@ class OrderManager:
             return True
 
         lot.note += "；保护单句柄缺失/已终态，实际持仓可能裸仓，需立即核查"
+        # Reconciliation must first recover the original order from a complete
+        # broker snapshot, then restore only verified remaining exposure.
+        lot.protection_restore_needed = True
+        self._save()
         logger.error("lot %s 入场已成交但无法确认有效 STOP 保护", lot.lot_id)
         return False
 

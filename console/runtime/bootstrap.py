@@ -231,6 +231,8 @@ class ConsoleServices:
         self.signals._shadow_task: Optional[asyncio.Task] = None
         self.signals._shadow_proposal_recorded: set = set()
         self.automatic._AUTO_NOTICE_EVENTS = {
+            "pyramid_entry_decision",
+            "pyramid_entry_ended",
             "pyramid_order_placed",
             "pyramid_entry_filled",
             "pyramid_order_failed",

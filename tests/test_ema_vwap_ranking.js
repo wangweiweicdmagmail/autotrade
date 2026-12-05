@@ -14,14 +14,96 @@ function history(count=60){return {version:1,source:'pinets:e9pb',period:9,inter
   ({time:OPEN+(i-1)*300,known_at:OPEN+i*300,value:100}))};}
 function row(zs){return {points:zs.map((z,i)=>[OPEN+i*60,100,100-z,1,100,101,99,100,z,'outer',Math.sign(z)])};}
 function score(zs){return scoreEmaVwap(row(zs),history(zs.length),OPEN+zs.length*60);}
+function closeCase(closes,{sign=1,tail=0,z=1.5}={}){
+ const count=closes.length*5+tail,r=row(Array(count).fill(sign*z));
+ for(const [i,p]of r.points.entries())p[7]=p[2]+sign*(i%5===4?closes[Math.floor(i/5)]:1);
+ return {row:r,history:history(count),asOf:OPEN+count*60};
+}
+const scoreClose=c=>scoreEmaVwap(c.row,c.history,c.asOf);
 
-test('60/40 bounded score combines position and elapsed outer duration, symmetrically',()=>{
- for(const [z,t,expected] of [[2,15,54],[-2.5,3,45.23076923076923],[3,1,43.63636363636363],[1.05,45,35.58441558441559]]){
+test('2sigma counts completed five-minute closes using each historical band, with strict equality and mirrored direction',()=>{
+ for(const sign of [1,-1]){
+  const c=closeCase([2,2.1,-3,3],{sign}),r=scoreClose(c);
+  assert(r.ready);assert.equal(r.two_sigma_count,2);assert.equal(r.two_sigma_samples,4);
+  assert.equal(sign===1?r.two_sigma_up_count:r.two_sigma_down_count,2);
+  assert.equal(sign===1?r.two_sigma_down_count:r.two_sigma_up_count,1);
+  assert.equal(r.score_parts.breakout,.1);
+  assert.equal(r.two_sigma_window_start,OPEN);assert.equal(r.two_sigma_window_end,OPEN+1200);
+  // Current bands cannot be applied retroactively to the old closes.
+  c.row.points.at(-1)[2]+=sign*.2;
+  assert.equal(scoreClose(c).two_sigma_count,2);
+ }
+});
+test('the last ten five-minute bars roll out old hits, grow honestly after open, and ignore incomplete bars',()=>{
+ const c=closeCase([...Array(10).fill(3),1,1],{tail:4});
+ const r=scoreClose(c);assert.equal(r.two_sigma_count,8);assert.equal(r.two_sigma_samples,10);
+ assert.equal(r.two_sigma_window_start,OPEN+600);assert.equal(r.two_sigma_window_end,OPEN+3600);
+ c.row.points.at(-1)[7]=c.row.points.at(-1)[2]+100;
+ assert.equal(scoreClose(c).two_sigma_count,8);
+ const early=scoreClose(closeCase([3,3]));assert.equal(early.two_sigma_samples,2);assert.equal(early.two_sigma_count,2);
+ const none=scoreClose(closeCase([],{tail:4}));assert.equal(none.two_sigma_samples,0);assert.equal(none.two_sigma_window_start,null);
+});
+test('count is a tie-break after duration but before distance, and never lifts an inside EMA above an outside EMA',()=>{
+ const a={symbol:'A',...scoreClose(closeCase([3,3],{z:1.1}))};
+ const b={symbol:'B',...scoreClose(closeCase([1,1],{z:5}))};
+ assert(a.outside_minutes===b.outside_minutes&&a.two_sigma_count>b.two_sigma_count);
+ assert(compareEmaVwap(a,b)<0);assert(a.score>b.score);
+ const older={symbol:'old',...scoreClose(closeCase([1,1],{tail:1,z:1.01}))};
+ assert(compareEmaVwap(older,a)<0);assert(older.score>a.score);
+ const inside={symbol:'inside',...scoreClose(closeCase([3,3],{z:.99}))};
+ assert.equal(inside.two_sigma_count,2);assert.equal(inside.score_parts.breakout,0);
+ assert(inside.score<=50&&a.score>=100);
+});
+test('partial five-minute source bars or invalid historical rails cannot fabricate counts; expired bad samples roll out',()=>{
+ const partial=closeCase([3,3]);partial.row.points.splice(1,1);
+ assert.equal(scoreClose(partial).reason,'two_sigma_history_pending');
+ const bad=closeCase([3,3]);bad.row.points[4][3]=-1;
+ assert.equal(scoreClose(bad).reason,'two_sigma_history_pending');
+ const old=closeCase(Array(11).fill(3));old.row.points[4][3]=-1;
+ assert.equal(scoreClose(old).two_sigma_count,10);
+ const zero=closeCase([3,3]);zero.row.points[4][3]=0;zero.row.points[4][7]=zero.row.points[4][2];
+ assert.equal(scoreClose(zero).two_sigma_count,1);
+});
+
+test('tiered score separates inside from outside and gives each elapsed minute priority, symmetrically',()=>{
+ for(const [z,t,expected] of [[2,15,115.0125],[-2.5,3,103.015],[3,1,101+1/60],[1.05,45,145+1/840]]){
   const r=score(Array(t+1).fill(z));assert(r.ready);assert.equal(r.outside_minutes,t);
   assert(Math.abs(r.score-expected)<1e-10);assert.equal(r.direction_sign,Math.sign(z));
   assert.equal(r.score,score(Array(t+1).fill(-z)).score);
  }
  assert.equal(score([2]).outside_minutes,0);assert.equal(EMA_VWAP_CONTRACT.ema_period,9);
+ assert.equal(score([2]).score_version,4);assert.equal(EMA_VWAP_CONTRACT.version,4);
+ assert.equal(score([1]).score,50);assert.equal(score([-1]).score,50);
+ assert.equal(score([.5]).score,25);
+});
+test('even a fresh outer segment outranks the boundary and an older inside segment earns no persistence points',()=>{
+ for(const sign of [1,-1]){
+  const inside=score(Array(100).fill(2*sign).concat(sign));
+  const fresh=score([sign*(1+1e-8)]);
+  assert.equal(inside.outer,false);assert.equal(inside.score,50);
+  assert.equal(inside.score_parts.tier,0);assert.equal(inside.score_parts.persistence,0);
+  assert.equal(fresh.outside_minutes,0);assert(fresh.score>=100&&fresh.score>inside.score);
+  assert(compareEmaVwap({symbol:'fresh',...fresh},{symbol:'inside',...inside})<0);
+ }
+});
+test('outside duration beats arbitrary distance; equal durations use absolute position then symbol',()=>{
+ const records=[['far',[-1000]],['old',Array(2).fill(-1.0001)],['same',Array(2).fill(2)],
+   ['tie',Array(2).fill(-2)],['inside',[.999]]].map(([symbol,zs])=>({symbol,...score(zs)}));
+ const sorted=records.sort(compareEmaVwap);
+ assert.deepEqual(sorted.map(r=>r.symbol),['same','tie','old','far','inside']);
+ for(let i=1;i<sorted.length;i++)assert(sorted[i-1].score>=sorted[i].score);
+});
+test('score order and explicit priority order agree over long, short, boundary and duration combinations',()=>{
+ const records=[];
+ for(const z of [-100,-2,-1.000001,-1,-.99,.1,.99,1,1.000001,2,99])
+  for(const t of [0,1,10,120])records.push({symbol:'S'+records.length,...score(Array(t+1).fill(z))});
+ const ordered=records.sort(compareEmaVwap);
+ for(let i=1;i<ordered.length;i++)assert(ordered[i-1].score>=ordered[i].score);
+ const views=rankingViews(records,Infinity,compareEmaVwap);
+ for(const rows of Object.values(views)){
+  let inside=false;
+  for(const r of rows){if(!r.outer)inside=true;else assert(!inside);}
+ }
 });
 test('strict outer boundary, re-entry and direction switch reset the current segment',()=>{
  assert.equal(score([1,1,1]).outer,false);assert.equal(score([-1]).outer,false);
@@ -37,9 +119,10 @@ test('unknown sigma and missing minutes never extend the streak',()=>{
  assert.equal(scoreEmaVwap(s,history(4),OPEN+240).outside_minutes,1);
  s.points.at(-1)[3]=0;assert.equal(scoreEmaVwap(s,history(4),OPEN+240).ready,false);
 });
-test('previous day and premarket do not inflate duration; regular cold start begins at first five-minute close',()=>{
+test('previous day is excluded, premarket continues, and regular cold start begins at first five-minute close',()=>{
  const r=row(Array(6).fill(2));r.points.unshift([OPEN-60,100,98,1,100,101,99,100,2,'outer',1]);
- assert.equal(scoreEmaVwap(r,history(6),OPEN+360).outside_minutes,5);
+ r.points.unshift([OPEN-86400,100,98,1,100,101,99,100,2,'outer',1]);
+ assert.equal(scoreEmaVwap(r,history(6),OPEN+360).outside_minutes,6);
  const h=history(6);h.values.shift();
  assert.equal(scoreEmaVwap(row(Array(6).fill(2)),h,OPEN+360).outside_minutes,1);
  const missing=history(10);missing.values.pop();
@@ -54,7 +137,7 @@ test('five-minute EMA is usable exactly at close; a forming or future value is n
  assert.equal(ema9Evidence(raw,bars,'extended',OPEN+359).values.length,2);
  assert.equal(ema9Evidence(raw,bars,'extended',OPEN+359).values.at(-1).value,110);
 });
-test('outer stocks precede inside fill; score, absolute position and symbol provide deterministic views',()=>{
+test('outer stocks precede inside fill; duration, absolute position and symbol provide deterministic views',()=>{
  const records=[['A',[1.9]],['B',Array(21).fill(-1.5)],['C',[.9]],['D',[-.7]],['E',[.9]],['Z',[0]]]
   .map(([symbol,zs])=>({symbol,...score(zs)}));
  const v=rankingViews(records,Infinity,compareEmaVwap);
@@ -122,6 +205,14 @@ test('UI selection keeps mixed/long/short, shows duration and score, and rejects
  const state=rhythmDisplaySlots(null,frame,[],'short','ema_vwap');assert.equal(state.rankingSort,'ema_vwap');assert.equal(state.rankingView,'short');
  assert.deepEqual(state.candidates,selected.rankings.short.map(r=>r.symbol));
  const ctx={number:String,signed:String,clock:String,gridLocation:()=>''};
- assert.match(MarketRhythm.methods.scoreDescription.call(ctx,selected.ranks[0]),/位置.*60.*持续.*40/s);
+ assert.match(MarketRhythm.methods.scoreDescription.call(ctx,selected.ranks[0]),/最近10根已收盘五分钟K线.*2σ.*连续时间.*绝对位置/s);
+ const bad=structuredClone(frame);bad.sortings.ema_vwap.scoring.outer_base_score=50;
+ assert.equal(rhythmSortedFrame(bad,'ema_vwap'),null);
+ const old=structuredClone(frame),contract=old.sortings.ema_vwap.scoring;
+ for(const key of ['score_method','inner_position_scale','outer_base_score','outer_minute_score','outer_position_tiebreak_scale','outer_two_sigma_score','two_sigma_window_bars','two_sigma_interval_seconds','two_sigma_threshold','two_sigma_price_source','two_sigma_rails_source','two_sigma_scope'])delete contract[key];
+ Object.assign(contract,{model:'ema9_vwap_persistence_5m_v1',version:1,weights:{position:60,persistence:40},time_scale_minutes:10,sort:'outside_first_score_desc_position_desc_symbol'});
+ old.cache_display={display_only:true};assert(rhythmSortedFrame(old,'ema_vwap').cache_display.display_only);
+ assert(MarketRhythm.computed.emaVwapRankingLegacy.call({frame:old}));
+ assert.match(MarketRhythm.methods.scoreDescription.call(ctx,{...selected.ranks[0],score_version:undefined,score_parts:{position:10,persistence:20}}),/旧版v1缓存/);
  frame.sortings.ema_vwap.scoring.pending=[{symbol:'NASDAQ:AAA'}];assert.equal(rhythmSortedFrame(frame,'ema_vwap'),null);
 });

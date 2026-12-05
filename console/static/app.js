@@ -2,6 +2,7 @@
 const { createApp } = Vue;
 const TV_EXTENSION_PRESENCE = 'chrome-extension://ehppgccaimaoccmhnncamnkpcknfmhge/presence.json';
 const TV_EXTENSION_DOWNLOAD = '/api/tv/extension.zip';
+const MANUAL_ENTRY_PAUSE_REASON = '手动开仓已暂停，请在执行监控中启动 EMA8预测回踩策略';
 const openingVwapClock = new Intl.DateTimeFormat('en-US', {
   timeZone: 'America/New_York', weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
@@ -66,6 +67,7 @@ createApp({
       lotsReady: false,
       orderSymbolFilter: '',
       orderKindFilter: 'all',
+      manualEntryPaused: true, // UI preference only; never sent to or enforced by the execution server.
       maxPositionPct: 140, // 仅单笔定量上限；同股累计不限比例，风险预算仍合计
       atrMult: 1.0,        // 全局止损 ATR 倍数（快照 status.stop_atr_mult 为准，全客户端同步）
       atrMultDirty: false, // 止损倍数输入框编辑中标记（编辑时不被快照覆盖）
@@ -152,10 +154,11 @@ createApp({
       autoCloseNotices: [],       // 自动平仓记录（语音/通知）
       autoNotices: [],            // 金字塔建仓/加仓/平仓事件（语音/通知）
       prioritySpeechCount: 0,
-      autoModel: 'ema9_pyramid',
+      autoModel: 'ema9_pullback',
       autoDirection: 1,
       autoInstanceId: 'default',
-      autoModels: [{ id: 'ema9_pyramid', name: 'EMA9-ST-ATR', execution_profile: 'ema9_legacy_pyramid' }],
+      autoModels: [{ id: 'ema9_pullback', name: 'EMA8', execution_profile: 'single_entry_fixed_stop', manual_direction: true },
+        { id: 'ema9_pyramid', name: 'EMA9-ST-ATR', execution_profile: 'ema9_legacy_pyramid' }],
       fvgReverseAlerts: [],       // 反向 FVG 守卫提醒（锁利/平仓失败）
       fvgReverseNotices: [],      // 反向 FVG 自动平仓记录（语音/通知）
       lastScanAlert: {},          // 已提醒过的持仓扫描（按 scanned_at 去重）
@@ -227,7 +230,7 @@ createApp({
       tvExtensionDownload: TV_EXTENSION_DOWNLOAD,
       // 悬浮交易台折叠状态（localStorage 持久化，小屏省空间）
       quoteLeaseClient: globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2),
-      deckCollapsed: (() => { try { return localStorage.getItem('deck_collapsed') === '1'; } catch (e) { return false; } })(),
+      deckCollapsed: true,
       fvgFreshIds: {},             // 会话内新到事件 id -> 到达时间（新鲜行高亮用）
       fvgInitDone: false,          // 首屏基线标记（首次快照不补报历史事件）
       lastFvgDataTime: null,       // 上一次数据时钟（bar 收盘滴答用，首次仅建基线）
@@ -313,7 +316,7 @@ createApp({
       btResult: null,
       btError: '',
       slots: [
-        { symbol: '', limitType: 'rhythm_market', orderType:'MKT', limitLevel:'vwap', candidateRanking:'trend',candidateView:'mixed',candidateSort:'position', stopMode:'vwap_sigma', manualDirection: null, directionConfirming: false,
+        { symbol: '', limitType: 'rhythm_market', orderType:'MKT', limitLevel:'vwap', candidateRanking:'trend',candidateView:'mixed',candidateSort:'position', stopMode:'atr_1', manualDirection: null, directionConfirming: false,
           vwapOutsideOnly:true, riskBudget:null },
       ],
       candidateProtection:{version:1,timed_breakeven_enabled:true,breakeven_minutes:5,trailing_enabled:false,trailing_source:'ema9_5m'},
@@ -413,6 +416,7 @@ createApp({
       return this.goldenEntryBlock(this.rangeGoldenSignal);
     },
     rangeAutoBlock() {
+      if (this.manualEntryPaused) return MANUAL_ENTRY_PAUSE_REASON;
       if (this.rangeTargetBlock) return this.rangeTargetBlock;
       if (!this.autoModels.some(model => model.id === 'ema7_autotrade_v2')) return 'EMA7 v2 模型未加载';
       const row = this.rangeSelectedRow;
@@ -537,6 +541,7 @@ createApp({
       return { flex: '1 1 auto', minHeight: '240px' };
     },
     selectedAutoModel() { return this.autoModels.find(m => m.id === this.autoModel) || {}; },
+    liveAutoModels() { return this.manualEntryPaused ? this.autoModels.filter(m => m.id === 'ema9_pullback') : this.autoModels; },
     executionOverview() {
       const rows = (this.auto && this.auto.instances) || [];
       return {
@@ -957,6 +962,7 @@ createApp({
       this.syncTvSignalHighlights();
     },
     openEma9TouchEntry(row){
+      if(this.pauseManualEntry())return;
       if(this.demoMode||this.placing||!row||row.time>this.now||this.now>=row.time+300)return;
       this.openRhythmTrade({symbol:row.symbol,frame:this.rhythmFrame,view:this.ema9WatchSource.view||'mixed',sort:this.ema9WatchSource.sort||'position',orderType:'EMA9_LMT'});
     },
@@ -965,7 +971,7 @@ createApp({
       for(const [index,slot] of this.slots.entries()){
         if(!slot.symbol)continue;
         fetch('/api/market/quote-lease',{method:'POST',headers:this.tradeHeaders(true),
-          body:JSON.stringify({symbol:slot.symbol,owner:this.quoteLeaseClient+':'+index,ttl:this.deckCollapsed?0:30})}).catch(()=>{});
+          body:JSON.stringify({symbol:slot.symbol,owner:this.quoteLeaseClient+':'+index,ttl:this.manualEntryPaused||this.deckCollapsed?0:30})}).catch(()=>{});
       }
     },
     nightTime(ts) { return ts ? new Date(ts * 1000).toLocaleString('zh-CN', { timeZone: 'America/New_York', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }) : '—'; },
@@ -1603,6 +1609,10 @@ createApp({
     // 策略：启动 / 停止 / 开仓候选决策
     async startAuto(target = null) {
       if (this.autoBusy) return;
+      if (this.manualEntryPaused && (target?.strategy || this.autoModel) !== 'ema9_pullback') {
+        this.$message.warning(MANUAL_ENTRY_PAUSE_REASON);
+        return;
+      }
       if (this.demoMode) {
         this.$message.info('演示模式不会启动真实策略');
         return;
@@ -1693,6 +1703,7 @@ createApp({
       }
     },
     async decideAutoProposal(p, action) {
+      if (action === 'approve' && this.pauseManualEntry()) return;
       const id = p.proposal_id;
       if (this.autoProposalBusy[id]) return;
       this.autoProposalBusy = { ...this.autoProposalBusy, [id]: true };
@@ -2375,16 +2386,16 @@ createApp({
     checkAutoNotices() {
       let dirty = false;
       const fresh = [];
+      const persisted = loadNotified('notified_pyramid');
       for (const n of this.autoNotices) {
-        if (!n.id || this.lastAutoNotice[n.id]) continue;
+        if (!n.id || this.lastAutoNotice[n.id] || persisted[n.id]) continue;
         this.lastAutoNotice[n.id] = n.ts || true;
         dirty = true;
         if (this.autoNoticesInitDone) fresh.push(n);
       }
       this.autoNoticesInitDone = true;
       fresh.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-      const spoken = [];
-      const failures = [];
+      const announcements = [];
       for (const n of fresh) {
         const ticker = (n.symbol || '').split(':').pop();
         const spelled = ticker.split('').join(' ');
@@ -2395,18 +2406,37 @@ createApp({
         let message = ticker;
         let type = 'info';
         let duration = 10000;
-        if (n.event === 'pyramid_order_placed') {
+        if (n.event === 'pyramid_entry_decision') {
+          title = '策略触发，正在开仓';
+          text = `${spelled} ${side}策略触发，正在开仓`;
+          message = `${ticker} ${side}，按原风险及止损规则提交市价单`;
+        } else if (n.event === 'pyramid_entry_blocked') {
+          title = '策略触发，未开仓';
+          text = `${spelled} 策略触发，开仓未通过，${n.reason || '请检查执行监控'}`;
+          message = `${ticker}：${n.reason || '开仓条件未通过'}`;
+          type = 'error';duration = 0;
+        } else if (n.event === 'pyramid_entry_pending' || n.event === 'pyramid_order_placed' && n.submission_pending) {
+          title = '开仓结果待核对';
+          text = `${spelled} 开仓结果待核对，请勿重复下单`;
+          message = `${ticker}：${n.error || '受理结果尚未确认'}，系统继续对账，不自动重发`;
+          type = 'warning';duration = 0;
+        } else if (n.event === 'pyramid_entry_ended') {
+          title = '开仓未成交，订单已结束';
+          text = `${spelled} 开仓未成交，${n.reason || '订单已结束'}`;
+          message = `${ticker}：${n.reason || '订单已结束'}，未确认任何成交`;
+          type = 'error';duration = 0;
+        } else if (n.event === 'pyramid_order_placed') {
           title = `${action}已提交`;
           text = `${spelled} ${side}${action}已提交，等待成交`;
           message = `${ticker} ${side} ${n.qty || 0} 股，${this.entryOrderTypeText(n)}，Pine 参考价 ${n.entry_px}，止损 ${n.stop_px}，等待成交`;
         } else if (n.event === 'pyramid_entry_filled') {
           title = `${action}已成交`;
-          text = `${spelled} ${side}${action}已成交`;
+          text = `${spelled} ${side}${n.dry_run ? '模拟' : ''}开仓成功，${action}已成交`;
           message = `${ticker} ${side} ${n.qty || 0} 股，成交均价 ${n.entry_px}`;
           type = 'success';
         } else if (n.event === 'pyramid_order_failed') {
           title = '自动策略下单失败';
-          text = `${spelled} 自动策略下单失败，请检查`;
+          text = `${spelled} 自动策略下单失败，${n.error || '请检查执行监控'}`;
           message = `${ticker}：${n.error || '下单失败，请检查日志'}`;
           type = 'error';
           duration = 0;
@@ -2431,11 +2461,10 @@ createApp({
         } else {
           continue;
         }
-        (type === 'error' ? failures : spoken).push(text);
+        announcements.push(text);
         this.$notify({ title, message, type, duration, position: 'bottom-right' });
       }
-      if (failures.length) this.speak(failures.join('。'), { priority: true });
-      if (spoken.length) this.speak(spoken.join('，'));
+      if (announcements.length) this.speak(announcements.join('。'), { queue: true, priority: true });
       if (dirty) saveNotified('notified_pyramid', this.lastAutoNotice);
     },
 
@@ -2717,6 +2746,7 @@ createApp({
     // 止损 = 现价 ∓ atrMult×ATR（锚定预期成交价而非含溢价限价，与服务端一致；atrMult = 全局止损倍数），
     // 股数按以损定量；服务端会按实时价重新定价，浏览器价仅供参考
     async chaseFvg(ev, force = false, forceReason = '') {
+      if (this.pauseManualEntry()) return;
       if (this.placing && !force) return;
       const bar = this.market[ev.symbol] && this.market[ev.symbol].bar;
       const close = bar && bar.close;
@@ -3150,7 +3180,14 @@ createApp({
       }
     },
 
+    pauseManualEntry() {
+      if (!this.manualEntryPaused) return false;
+      this.deckCollapsed = true;
+      this.$message.warning(MANUAL_ENTRY_PAUSE_REASON);
+      return true;
+    },
     openRhythmTrade({symbol,frame,ranking='trend',view='mixed',sort='position',orderType='MKT'}) {
+      if (this.pauseManualEntry()) return;
       if (!symbol || ranking!=='trend') return;
       this.rhythmFrame=frame;
       this.slots[0].candidateView=view;this.slots[0].candidateSort=sort;
@@ -3181,6 +3218,7 @@ createApp({
       return false;
     },
     async rangeGoldenOrder() {
+      if (this.pauseManualEntry()) return;
       if (this.rangeActionBusy || this.placing || this.autoBusy) return;
       if (this.rangeGoldenBlock) return this.$message.warning(this.rangeGoldenBlock);
       const row = this.rangeGoldenSignal;
@@ -3192,6 +3230,7 @@ createApp({
       } finally { this.rangeActionBusy = false; }
     },
     async rangeStartAuto() {
+      if (this.pauseManualEntry()) return;
       if (this.rangeActionBusy || this.placing || this.autoBusy) return;
       if (this.rangeAutoBlock) return this.$message.warning(this.rangeAutoBlock);
       const row = this.rangeSelectedRow;
@@ -3217,6 +3256,7 @@ createApp({
       this.tvShow(row.symbol);
     },
     async prepareOpeningVwap(row, cancel = false) {
+      if (!cancel && this.pauseManualEntry()) return;
       if (this.demoMode || this.openingVwapBusy[row.id]) return;
       this.openingVwapBusy[row.id] = true;
       try {
@@ -3747,7 +3787,7 @@ createApp({
     },
 
     manualStopModeForSlot(slot) {
-      return slot.orderType==='EMA9_LMT'?'atr_1':slot.stopMode||'vwap_sigma';
+      return slot.orderType==='EMA9_LMT'?'atr_1':slot.stopMode||'atr_1';
     },
 
     ema9LimitStop(data,side,price,now=Date.now()/1000) {
@@ -4154,6 +4194,7 @@ createApp({
     openingBreakoutEntryDisabled(row) {
       if (this.demoMode || this.placing) return true;
       if (row.status === 'armed') return false;
+      if (this.manualEntryPaused) return true;
       if (row.status && !['preview', 'confirmed'].includes(row.status)) return true;
       const confirmedAt = row.confirmed_at || row.time;
       if (row.status !== 'preview' && this.now >= confirmedAt + 20) return true;
@@ -4199,6 +4240,7 @@ createApp({
     },
 
     goldenEntryBlock(row) {
+      if (this.manualEntryPaused) return MANUAL_ENTRY_PAUSE_REASON;
       if (this.demoMode) return '演示模式';
       if (!row || this.now >= row.time + 300) return '当前没有有效的黄金信号';
       if (this.goldenSubmitted[row.id]) return '该黄金信号已提交';
@@ -4241,6 +4283,7 @@ createApp({
     },
 
     async prepareOpeningBreakout(row) {
+      if (row.status !== 'armed' && this.pauseManualEntry()) return;
       if (this.openingBreakoutEntryDisabled(row)) return;
       const cancel = row.status === 'armed';
       this.placing = true;
@@ -4274,6 +4317,7 @@ createApp({
 
     async placeOpeningBreakout(row) {
       if (['preview', 'armed'].includes(row.status)) return this.prepareOpeningBreakout(row);
+      if (this.pauseManualEntry()) return;
       if (this.openingBreakoutEntryDisabled(row)) return;
       this.placing = true;
       try {
@@ -4294,6 +4338,7 @@ createApp({
     },
 
     async placeOrder(slot, force = false, forceReason = '', validate = null) {
+      if (this.pauseManualEntry()) return;
       if (this.placing && !force) return;
       if (!slot.ready || !(slot.qty > 0)) return this.$message.warning('行情或风险定量未就绪，无法下单');
       const entryChecksPass=()=>{const failed=this.manualEntryChecks(slot).find(c=>!c.ok);if(failed)this.$message.warning(failed.label+'：'+failed.detail);return !failed;};
@@ -4309,10 +4354,10 @@ createApp({
         ? this.slots.find(source => source.symbol === slot.symbol)?.manualDirection : null;
       const directionStillSelected = () => slot.manualUserDirection
         ? !this.candidateAdmissionReason(slot.symbol,slot.side,slot.candidateRanking||'trend',slot.candidateView||'mixed',slot.candidateSort||'position')
-          &&this.slots.some(s=>s.symbol===slot.symbol&&this.manualSelectedSide(s)===slot.side&&this.manualStopModeForSlot(s)===(slot.manualStopMode||'vwap_sigma'))
+          &&this.slots.some(s=>s.symbol===slot.symbol&&this.manualSelectedSide(s)===slot.side&&this.manualStopModeForSlot(s)===(slot.manualStopMode||'atr_1'))
         : this.status.candidate_entry_required
         ? !this.candidateAdmissionReason(slot.symbol,slot.side,slot.candidateRanking||'trend',slot.candidateView||'mixed',slot.candidateSort||'position')
-          &&this.slots.some(s=>s.symbol===slot.symbol&&(s.candidateRanking||'trend')===(slot.candidateRanking||'trend')&&(s.candidateView||'mixed')===(slot.candidateView||'mixed')&&this.manualStopModeForSlot(s)===(slot.manualStopMode||'vwap_sigma'))
+          &&this.slots.some(s=>s.symbol===slot.symbol&&(s.candidateRanking||'trend')===(slot.candidateRanking||'trend')&&(s.candidateView||'mixed')===(slot.candidateView||'mixed')&&this.manualStopModeForSlot(s)===(slot.manualStopMode||'atr_1'))
         : slot.marketDirectionMode !== 'manual'
         || this.slots.some(source => source.symbol === slot.symbol && source.limitType === 'market'
           && source.manualDirection === manualChoice && manualChoice?.side === slot.side);
@@ -4332,7 +4377,7 @@ createApp({
           limit_type: slot.limitType === 'rhythm_market' ? (slot.orderType==='EMA9_LMT'?'ema9_limit':slot.orderType==='LMT'?'vwap_limit':'market') : slot.limitType, reason,
           vwap_limit_level:slot.limitLevel||'vwap',
           entry_mode: slot.limitType === 'rhythm_market' ? 'rhythm_atr' : 'default',
-          manual_stop_mode: slot.manualStopMode || 'vwap_sigma',
+          manual_stop_mode: slot.manualStopMode || 'atr_1',
           candidate_ranking: slot.candidateRanking || 'trend',
           candidate_view: slot.candidateView || 'mixed',
           candidate_sort: slot.candidateSort || 'position',
@@ -4474,6 +4519,12 @@ createApp({
       if (v === null || v === undefined) return '—';
       const n = Number(v);
       return n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+    },
+    fmtDailyPnl(value) {
+      if (!Number.isFinite(value)) return '—';
+      return value.toLocaleString('en-US', {
+        style: 'currency', currency: 'USD', signDisplay: 'exceptZero',
+      });
     },
     clock(ts) {
       if (!ts) return '--:--:--';

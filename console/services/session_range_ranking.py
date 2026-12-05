@@ -14,7 +14,7 @@ def cycle_at(stamp):
         reference_kind='premarket' if stamp < opening + 900 else 'opening15',
         reference_status='forming' if stamp < opening else 'locked_premarket' if stamp < opening + 900 else 'locked_opening15',
         switch_at=opening + 900, phase='premarket' if pre else 'regular',
-        active_sortings=['premarket_position'] if pre else
+        active_sortings=['premarket_position', 'ema_vwap'] if pre else
             ['st_consistency', 'dc_breakout', 'premarket_position', 'ema_vwap'] if stamp < opening + 900 else
             ['st_consistency', 'dc_breakout', 'premarket_position', 'opening_boundary', 'ema_vwap'])
 
@@ -26,11 +26,12 @@ def validate_session_range(frame):
         normalization='(close-reference_midpoint)/(reference_width/2)', score_unit='reference_half_width',
         sort='abs_position_desc_then_symbol', views=['mixed', 'long', 'short'],
         reference_policy='premarket_until_0945_then_opening15', opening_window_minutes=15)
+    legacy = dict(cycle, active_sortings=['premarket_position']) if cycle['phase'] == 'premarket' else cycle
     if (any(score.get(k) != v for k, v in contract.items()) or type(score.get('version')) is not int
-            or stamp % 300 or frame.get('ranking_cycle') != cycle
+            or stamp % 300 or frame.get('ranking_cycle') not in (cycle, legacy)
             or (frame.get('ranking_session') or {}).get('phase') != cycle['phase']):
         raise ValueError('区间切换或五分钟榜单契约无效')
-    if set(frame.get('sortings') or {}) != set(cycle['active_sortings']):
+    if set(frame.get('sortings') or {}) != set(frame['ranking_cycle']['active_sortings']):
         raise ValueError('当前交易阶段的榜单集合未齐备')
     pending = score.get('pending'); excluded = score.get('excluded')
     if not isinstance(pending, list) or not isinstance(excluded, list):

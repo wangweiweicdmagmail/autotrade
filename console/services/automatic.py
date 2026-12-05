@@ -21,15 +21,33 @@ class AutomaticService:
             f"auto_{event_type}" if not event_type.startswith("auto_") else event_type,
             **data,
         )
-        if event_type not in self.context.automatic._AUTO_NOTICE_EVENTS:
+        # Notification projection only: retain original audit events and never
+        # change admission, submit, retry, or position state for speech.
+        notice_event = event_type
+        if event_type == 'pyramid_signal' and data.get('action') == 'ignored':
+            notice_event = 'pyramid_entry_blocked'
+        elif event_type == 'pyramid_order_failed' and data.get('group_id'):
+            try:
+                rows = self.context.order_mgr.list_lots()
+                pending = any((row.get('signal_snapshot') or {}).get('group_id') == data['group_id']
+                    and (row.get('state') in ('PENDING', 'ACTIVE', 'CLOSING')
+                        or row.get('entry_submission_pending')
+                        or (row.get('entry_cumulative_qty', 0) > 0 and row.get('avg_fill', 0) > 0))
+                    for row in rows)
+            except Exception:
+                pending = True  # Failure to verify an intent is not a confirmed rejection.
+            if pending:
+                notice_event = 'pyramid_entry_pending'
+        if event_type not in self.context.automatic._AUTO_NOTICE_EVENTS and notice_event == event_type:
             return
         if event_type == "pyramid_flat" and (not data.get("had_fill")):
             return
-        notice_id = f"{time.time_ns()}:{event_type}:{data.get('symbol', '')}"
+        notice_id = data.get('notice_id') or f"{time.time_ns()}:{event_type}:{data.get('symbol', '')}"
         self.context.automatic._auto_notices[notice_id] = {
             "id": notice_id,
-            "event": event_type,
+            "event": notice_event,
             "ts": time.time(),
+            "dry_run": not bool(getattr(getattr(self.context, 'gateway', None), 'enabled', True)),
             **data,
         }
         while len(self.context.automatic._auto_notices) > 100:

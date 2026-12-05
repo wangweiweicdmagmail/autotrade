@@ -351,7 +351,7 @@ def test_api_start_uses_current_risk_and_requires_e9(console_app, monkeypatch):
     monkeypatch.setattr(app.collector, 'latest', lambda: market)
     calls = []
     monkeypatch.setattr(app.auto_engine, 'start', lambda symbols, risk, directions: calls.append((symbols, risk, directions)) or symbols)
-    req = schemas.AutoStartRequest(symbols=['NVDA'], params={'initial_risk_usd': 450})
+    req = schemas.AutoStartRequest(symbols=['NVDA'], params={'initial_risk_usd': 350})
     preview = run(app.automatic.api_auto_start(req, trader='master', preview=True))
     assert preview['directions'] == {'NASDAQ:NVDA': 1, 'NASDAQ:QQQ': 1}
     with pytest.raises(app.HTTPException, match='尚未确认'):
@@ -368,7 +368,7 @@ def test_api_start_uses_current_risk_and_requires_e9(console_app, monkeypatch):
     market['NASDAQ:NVDA']['e9']['direction'] = -1
     with pytest.raises(app.HTTPException, match='已变化'):
         run(app.automatic.api_auto_start(req, trader='master'))
-    assert calls == [(['NASDAQ:NVDA'], 450, {'NASDAQ:NVDA': 1})] * 3
+    assert calls == [(['NASDAQ:NVDA'], 350, {'NASDAQ:NVDA': 1})] * 3
     assert result['params']['risk_ratios'] == [1.0, 2.0 / 3.0, 1.0 / 3.0]
 
 def test_api_start_rejects_missing_e9(console_app, monkeypatch):

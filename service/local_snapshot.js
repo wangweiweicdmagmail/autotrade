@@ -142,6 +142,8 @@ function fvgFromPeriod(p, periods, idx) {
           snapshot[definition.key].indicator_known_at = rows[0].indicator_known_at;
         if (rows[0]?.indicator_revision != null)
           snapshot[definition.key].indicator_revision = rows[0].indicator_revision;
+        if (rows[0]?.execution_plan_retained === true)
+          snapshot[definition.key].execution_plan_retained = true;
       }
     }
     return snapshot;

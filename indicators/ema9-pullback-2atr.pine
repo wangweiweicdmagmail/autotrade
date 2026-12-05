@@ -1,26 +1,36 @@
 //@version=6
-indicator("EMA9 Pullback · 2ATR", overlay=true)
+indicator("EMA8", overlay=true)
 
 // The execution instance chooses its direction at startup. The two independent
 // plans below let the shared executor select that plan without computing EMA/ATR.
 displaySide = input.string("Long", "Chart direction", options=["Long", "Short"])
-emaLength = input.int(9, "EMA period", minval=1)
+emaLength = input.int(8, "EMA period", minval=1)
+predictionFactor = input.float(1.0, "Prediction coefficient", minval=0.0, step=0.1)
 atrLength = input.int(14, "ATR period", minval=1)
 atrMultiplier = input.float(2.0, "Initial stop ATR multiple", minval=0.01)
 
 emaLine = ta.ema(close, emaLength)
+// Published EMA_9 is also consumed by the independent EMA9 ranking and manual
+// limit entry. Keep that reference at 9; only this strategy's forecast uses 8.
+referenceEma9 = ta.ema(close, 9)
+// Current bar's target uses only the last two completed five-minute EMA values.
+// It stays fixed even while this bar's close, EMA and ATR continue to change.
+predictionBase = emaLine[1]
+predictionPrevious = emaLine[2]
+predictionTarget = predictionBase + predictionFactor * (predictionBase - predictionPrevious)
 atrValue = ta.atr(atrLength)
 entryPrice = math.round_to_mintick(close)
 longStop = math.round_to_mintick(close - atrMultiplier * atrValue)
 shortStop = math.round_to_mintick(close + atrMultiplier * atrValue)
-ready = bar_index >= math.max(emaLength, atrLength) - 1 and not na(atrValue) and atrValue > 0 and entryPrice > 0
+baseReady = bar_index >= math.max(emaLength, atrLength) - 1 and not na(atrValue) and atrValue > 0 and entryPrice > 0
+ready = baseReady and not na(predictionTarget) and predictionTarget > 0
 validLong = ready and longStop > 0 and longStop < entryPrice
 validShort = ready and shortStop > entryPrice
 
-// Inspect the current observed price: an earlier wick touching a moving EMA
+// Inspect the current observed price: an earlier wick touching the target
 // must not cause a late entry after price has already bounced away.
-longTouch = low <= emaLine and high >= emaLine and close <= emaLine
-shortTouch = low <= emaLine and high >= emaLine and close >= emaLine
+longTouch = low <= predictionTarget and high >= predictionTarget and close <= predictionTarget
+shortTouch = low <= predictionTarget and high >= predictionTarget and close >= predictionTarget
 longSignal = validLong and longTouch ? 1 : 0
 shortSignal = validShort and shortTouch ? 1 : 0
 direction = displaySide == "Long" ? 1 : -1
@@ -32,17 +42,39 @@ plot(entryPrice, title="Entry_Price", display=display.data_window, offset=0)
 plot(longStop, title="Long_Stop", display=display.data_window, offset=0)
 plot(shortStop, title="Short_Stop", display=display.data_window, offset=0)
 plot(atrValue, title="ATR", display=display.data_window, offset=0)
-plot(emaLine, title="EMA_9", display=display.data_window, offset=0)
+plot(referenceEma9, title="EMA_9", display=display.data_window, offset=0)
 plot(longSignal, title="Long_Entry_Signal", display=display.data_window, offset=0)
 plot(shortSignal, title="Short_Entry_Signal", display=display.data_window, offset=0)
 plot(1, title="Long_Direction", display=display.data_window, offset=0)
 plot(-1, title="Short_Direction", display=display.data_window, offset=0)
 
-plot(emaLine, title="EMA9", color=color.orange, linewidth=2)
+plot(emaLine, title="Prediction EMA", color=color.orange, linewidth=2)
+plot(predictionTarget, title="Predicted target", color=color.aqua, linewidth=2, style=plot.style_stepline)
 stopReference = direction == 1 ? (validLong ? longStop : na) : (validShort ? shortStop : na)
 plot(stopReference, title="Initial stop reference", color=color.red, style=plot.style_linebr)
 
 // Minute-clocked indicator plan; Quote touch is evaluated by the execution adapter.
-plot(emaLine, "Quote_Touch_Price", display=display.data_window, offset=0)
+plot(predictionTarget, "Quote_Touch_Price", display=display.data_window, offset=0)
 plot(validLong ? 1 : 0, "Quote_Long_Ready", display=display.data_window, offset=0)
 plot(validShort ? 1 : 0, "Quote_Short_Ready", display=display.data_window, offset=0)
+plot(predictionFactor, "Quote_Prediction_Factor", display=display.data_window, offset=0)
+plot(predictionBase, "Quote_Prediction_Base", display=display.data_window, offset=0)
+plot(predictionPrevious, "Quote_Prediction_Previous", display=display.data_window, offset=0)
+plot(emaLine, "Quote_EMA", display=display.data_window, offset=0)
+plot(emaLength, "Quote_EMA_Period", display=display.data_window, offset=0)
+
+// Only the minute adapter may promote this plan, after this five-minute bar
+// really closes. It avoids waiting for the next bar's first minute to close.
+nextPrediction = emaLine + predictionFactor * (emaLine - emaLine[1])
+nextReady = baseReady and not na(nextPrediction) and nextPrediction > 0
+plot(direction, "Quote_Next_Direction", display=display.data_window, offset=0)
+plot(nextPrediction, "Quote_Next_Touch_Price", display=display.data_window, offset=0)
+// Keep the original close-based, tick-rounded ATR distance. Quote execution
+// reanchors that same distance to the observed trigger price, as before.
+plot(entryPrice, "Quote_Next_Entry_Price", display=display.data_window, offset=0)
+plot(longStop, "Quote_Next_Long_Stop", display=display.data_window, offset=0)
+plot(shortStop, "Quote_Next_Short_Stop", display=display.data_window, offset=0)
+plot(nextReady and longStop > 0 and longStop < entryPrice ? 1 : 0, "Quote_Next_Long_Ready", display=display.data_window, offset=0)
+plot(nextReady and shortStop > entryPrice ? 1 : 0, "Quote_Next_Short_Ready", display=display.data_window, offset=0)
+plot(emaLine, "Quote_Next_Prediction_Base", display=display.data_window, offset=0)
+plot(emaLine[1], "Quote_Next_Prediction_Previous", display=display.data_window, offset=0)

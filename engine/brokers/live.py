@@ -20,6 +20,19 @@ class LiveBroker:
     def save_pyramid_state(self, group_id: str, state: dict) -> None:
         self._om.save_pyramid_state(group_id, state)
 
+    def find_entry_lot(self, symbol, strategy_id, instance_id, group_id, entry_index):
+        """Recover a durable submission identity, never infer it from price/qty."""
+        matches = []
+        for row in self._om.list_lots():
+            meta = row.get('signal_snapshot') or {}
+            if (row['symbol'] == symbol and row.get('limit_type') == f'auto_{strategy_id}'
+                    and meta.get('strategy_id') == strategy_id
+                    and meta.get('strategy_instance_id') == instance_id
+                    and meta.get('group_id') == group_id
+                    and meta.get('entry_index') == entry_index):
+                matches.append(row['lot_id'])
+        return self._om.get(matches[0]) if len(matches) == 1 else None
+
     async def place_limit_stop(
         self,
         symbol: str,

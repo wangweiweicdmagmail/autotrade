@@ -112,14 +112,38 @@ function rhythmRankingReady(frame) {
     &&Array.isArray(c.missing)&&c.missing.length===0;
 }
 
-const RHYTHM_SORT_OPTIONS=Object.freeze([{value:'position',label:'小区间位置'},{value:'premarket_position',label:'盘前高低点'},{value:'dc_breakout',label:'DC持续突破'},{value:'opening_boundary',label:'小区间边界'},{value:'ema_vwap',label:'EMA9趋势保持'}]);
+const RHYTHM_SORT_OPTIONS=Object.freeze([{value:'ema_vwap',label:'EMA9趋势保持'},{value:'position',label:'小区间位置'},{value:'premarket_position',label:'盘前高低点'},{value:'dc_breakout',label:'DC持续突破'},{value:'opening_boundary',label:'小区间边界'}]);
+function rhythmSortEnabled(frame,sort){
+  return sort==='position'||sort==='ema_vwap'||!frame?.ranking_cycle||frame.ranking_cycle.active_sortings.includes(sort);
+}
+function validEmaVwapScoring(score){
+  if(score?.source!=='pinets:e9pb'||score.ema_interval_seconds!==300||score.ema_period!==9)return false;
+  if(score.version===1)return score.model==='ema9_vwap_persistence_5m_v1'
+    &&score.weights?.position===60&&score.weights?.persistence===40&&score.time_scale_minutes===10;
+  if(score.version===2)return score.model==='ema9_vwap_persistence_5m_v2'
+    &&score.score_method==='outer_tier_elapsed_minutes_v1'&&score.inner_position_scale===50
+    &&score.outer_base_score===100&&score.outer_minute_score===1&&score.outer_position_tiebreak_scale===0.5
+    &&score.sort==='outside_first_duration_desc_position_desc_symbol'
+    &&!('weights' in score)&&!('time_scale_minutes' in score);
+  return [3,4].includes(score.version)&&score.model==='ema9_vwap_persistence_5m_v'+score.version
+    &&score.score_method==='outer_tier_duration_2sigma_count_v1'&&score.inner_position_scale===50
+    &&score.outer_base_score===100&&score.outer_minute_score===1&&score.outer_two_sigma_score===0.05
+    &&score.outer_position_tiebreak_scale===0.025&&score.two_sigma_window_bars===10
+    &&score.two_sigma_interval_seconds===300&&score.two_sigma_threshold===2
+    &&score.two_sigma_price_source==='confirmed_5m_close'
+    &&score.two_sigma_rails_source===(score.version===4?'last_confirmed_1m_in_5m':'confirmed_1m_at_5m_close')
+    &&score.two_sigma_scope===(score.version===4?'current_extended_session':'current_regular_session')
+    &&(score.version!==4||score.reset==='04:00 America/New_York')
+    &&score.sort==='outside_first_duration_desc_2sigma_count_desc_position_desc_symbol'
+    &&!('weights' in score)&&!('time_scale_minutes' in score);
+}
 function rhythmSortedFrame(frame,sort='position'){
   if(sort==='position')return frame;
   if(!['st_consistency','dc_breakout','premarket_position','opening_boundary','ema_vwap'].includes(sort))return null;
   const variant=frame?.sortings?.[sort],score=variant?.scoring;
-  const valid=sort==='ema_vwap'?score?.model==='ema9_vwap_persistence_5m_v1'&&score.source==='pinets:e9pb'&&score.ema_interval_seconds===300&&score.ema_period===9&&score.weights?.position===60&&score.weights?.persistence===40&&score.time_scale_minutes===10:sort==='opening_boundary'?score?.model==='opening15_boundary_distance_1m_v1'&&score.source==='pinets:opening_position'&&score.sort==='boundary_distance_asc_then_symbol'&&score.views?.length===1&&score.views[0]==='mixed':sort==='premarket_position'?score?.model==='premarket_midpoint_position_1m_v1'&&score.window_start==='04:00'&&score.window_end==='09:30'&&score.source==='pinets:premarket_position'&&Array.isArray(score.excluded):sort==='st_consistency'?score?.model==='st_direction_count_1m_v1'&&score.atr_period===10&&score.multiplier===3:
+  const valid=sort==='ema_vwap'?validEmaVwapScoring(score):sort==='opening_boundary'?score?.model==='opening15_boundary_distance_1m_v1'&&score.source==='pinets:opening_position'&&score.sort==='boundary_distance_asc_then_symbol'&&score.views?.length===1&&score.views[0]==='mixed':sort==='premarket_position'?score?.model==='premarket_midpoint_position_1m_v1'&&score.window_start==='04:00'&&score.window_end==='09:30'&&score.source==='pinets:premarket_position'&&Array.isArray(score.excluded):sort==='st_consistency'?score?.model==='st_direction_count_1m_v1'&&score.atr_period===10&&score.multiplier===3:
     ['dc_breakout_count_position_1m_v2','dc_breakout_count_position_1m_v3'].includes(score?.model)&&score.channel_length===60&&score.window_minutes===10;
-  if(!variant||!valid||!(sort==='dc_breakout'?[2,3].includes(score.version):score.version===1)||!Array.isArray(score.pending)||score.pending.length
+  if(!variant||!valid||!(sort==='dc_breakout'?[2,3].includes(score.version):sort==='ema_vwap'?[1,2,3,4].includes(score.version):score.version===1)||!Array.isArray(score.pending)||score.pending.length
     ||!variant.rankings||!variant.rank_positions)return null;
   return {...frame,...variant,ranking_sort:sort};
 }
@@ -368,8 +392,8 @@ const RhythmTrack = {
 
 const MarketRhythm = {
   components:{RhythmTrack},props:{active:Boolean,openingEntryEnabled:{type:Boolean,default:false},tvSyncStatus:String,market:Object,directionSnapshot:{type:Object,default:()=>({version:0,rows:{}})},tdSnapshot:{type:Object,default:()=>({version:0,rows:{}})},now:Number,lots:Array,trader:String,
-    positionsReady:{type:Boolean,default:true},rankingSnapshotId:{type:String,default:''}},emits:['select','open','manage','frame','grid','ema9-watch'],
-  data:()=>({frame:null,error:'',loading:false,selected:'',view:'price',rankingView:'mixed',rankingSort:'position',windowMinutes:390,focus:null,locked:false,clockNow:Date.now()/1000,displayState:null,selectionSyncPending:false,selectionSyncRevision:0}),
+    positionsReady:{type:Boolean,default:true},manualEntryPaused:{type:Boolean,default:false},rankingSnapshotId:{type:String,default:''}},emits:['select','open','manage','frame','grid','ema9-watch'],
+  data:()=>({frame:null,error:'',loading:false,selected:'',view:'price',rankingView:'mixed',rankingSort:'ema_vwap',windowMinutes:390,focus:null,locked:false,clockNow:Date.now()/1000,displayState:null,selectionSyncPending:false,selectionSyncRevision:0}),
   mounted(){this.requestId=0;this.loadDisplay();if(this.active)this.start();},
   beforeUnmount(){this.stop();},
   watch:{active(value){if(value){this.start();this.publishGrid();}else this.stop();},
@@ -391,6 +415,7 @@ const MarketRhythm = {
     rankingPending(){return !!this.frame&&(this.frame.batch_progress?.waiting||!rhythmRankingReady(this.frame)||!rhythmSortedFrame(this.frame,this.rankingSort||'position'));},
     sortOptions(){return RHYTHM_SORT_OPTIONS;},
     emaVwapRankingAvailable(){return !!rhythmSortedFrame(this.frame,'ema_vwap');},
+    emaVwapRankingLegacy(){return [1,2,3].includes(this.frame?.sortings?.ema_vwap?.scoring?.version);},
     boundaryRankingAvailable(){return !!rhythmSortedFrame(this.frame,'opening_boundary');},
     premarketRankingAvailable(){return !!rhythmSortedFrame(this.frame,'premarket_position');},
     premarketExclusionDetails(){
@@ -529,6 +554,7 @@ const MarketRhythm = {
     liveDirection(symbol){return rhythmVwapFact(this.directionSnapshot?.rows?.[symbol],this.now??this.clockNow);},
     liveTd(symbol){return rhythmTdFact(this.tdSnapshot?.rows?.[symbol],this.now??this.clockNow);},
     tdTitle(fact){return fact.known?'K线 '+rhythmTime(fact.bar_time)+' ET · '+rhythmTime(fact.confirmed_at)+' 收盘确认 · TD '+(fact.count>0?'+':'')+fact.count+(fact.ready?'':' · '+fact.reason):fact.reason;},
+    sortEnabled(sort){return rhythmSortEnabled(this.frame,sort);},
     loadDisplay(){
       this.displayState=null;
       try{const saved=JSON.parse(localStorage.getItem('rhythm_display_v2:'+(this.trader||'master')));
@@ -572,7 +598,7 @@ const MarketRhythm = {
         if(this.frame?.revision!==frame.revision||this.frame?.selected!==frame.selected
             ||JSON.stringify(this.frame?.batch_progress)!==JSON.stringify(frame.batch_progress)){
           this.frame=frame;
-          if(frame.ranking_cycle&&this.rankingSort!=='position'&&!frame.ranking_cycle.active_sortings.includes(this.rankingSort))this.rankingSort='position';
+          if(!rhythmSortEnabled(frame,this.rankingSort))this.rankingSort='ema_vwap';
           if(!(this.positions||[]).some(p=>p.symbol===this.selected))this.selected=frame.selected;
           this.$emit('frame',frame);
           if(!this.locked)this.focus=null;
@@ -606,13 +632,14 @@ const MarketRhythm = {
     openRank(row){
       if(row?.rankingType==='td')return; // Retired client-side board source.
       if(row?.isHeld){this.manageRank(row);return;}
+      if(this.manualEntryPaused)return;
       if(!row?.symbol||![1,-1].includes(row.direction_sign))return;
       this.selected=row.symbol;this.$emit('select',row.symbol,{view:this.rankingView||'mixed',sort:this.rankingSort||'position'});
       this.$emit('open',{symbol:row.symbol,frame:this.frame,view:this.rankingView||'mixed',sort:this.rankingSort||'position'});
     },
     manageRank(row){if(row?.symbol){this.selected=row.symbol;this.$emit('select',row.symbol);this.$emit('manage',row.symbol);}},
     rowDescription(row){
-      if(Number.isFinite(row.ema_vwap_position))return (row.isHeld?row.position.qty+'股 · ':'')+'EMA9 '+this.signed(row.ema_vwap_position)+'σ · '+(row.outer?'外轨 '+row.outside_minutes+'分钟':'轨内补位')+' · '+this.number(row.score)+'分';
+      if(Number.isFinite(row.ema_vwap_position))return (row.isHeld?row.position.qty+'股 · ':'')+'EMA9 '+this.signed(row.ema_vwap_position)+'σ · '+(row.outer?'外轨 '+row.outside_minutes+'分钟':'轨内补位')+(row.score_version>=3?' · 五分钟2σ '+row.two_sigma_count+'/'+row.two_sigma_samples:'')+' · '+this.number(row.score)+'分';
       if(Number.isFinite(row.boundary_distance))return (row.isHeld?row.position.qty+'股 · ':'')+'距'+(row.boundary_target_side==='upper'?'上沿':'下沿')+' '+this.number(row.boundary_distance)+'半宽 · 目标 '+this.number(row.boundary_target);
       if(Number.isFinite(row.premarket_position))return (row.isHeld?row.position.qty+'股 · ':'')+'盘前位置 '+this.signed(row.premarket_position);
       if(Number.isSafeInteger(row.dc_count))return (row.isHeld?row.position.qty+'股 · ':'')+'DC最近10分钟突破 '+row.dc_count+'次 · 位置'+this.signed(row.dc_position);
@@ -629,8 +656,13 @@ const MarketRhythm = {
         +'(确认5分钟EMA9−确认1分钟VWAP) / 1σ\n'
         +'VWAP '+this.number(row.vwap)+' · 标准差 '+this.number(row.sigma)+'\n'
         +(row.outer?'同侧外轨连续 '+row.outside_minutes+'分钟，自 '+this.clock(row.outside_start)+' ET 确认开始':'轨内补位；上一段外轨 '+row.previous_outside_minutes+'分钟')+'\n'
-        +'位置 '+this.number(row.score_parts.position)+'/60 · 持续 '+this.number(row.score_parts.persistence)+'/40 · 合计 '+this.number(row.score)+'分\n'
-        +'09:30重计时，首次外轨为0分钟；仅完整确认分钟。排序仅用于选股\n'+this.gridLocation(row);
+        +(row.score_version>=3
+          ?'最近10根已收盘五分钟K线（已有'+row.two_sigma_samples+'根），同向收盘严格超2σ：'+row.two_sigma_count+'次\n'
+            +'上侧 '+row.two_sigma_up_count+'次 · 下侧 '+row.two_sigma_down_count+'次；逐根用当时VWAP／σ，连续在外连续计数\n'
+            +(row.outer?'外轨基础100分 · 每分钟1分 · 2σ次数补分 '+this.number(row.score_parts.breakout)+'/0.5 · 位置补分 '+this.number(row.score_parts.position)+'/0.025':'轨内位置 '+this.number(row.score_parts.position)+'/50，2σ次数仅观察')+' · 合计 '+this.number(row.score)+'分\n外轨优先 → 连续时间 → 五分钟2σ次数 → 绝对位置 → 股票代码\n'
+          :row.score_version===2?'旧版v2缓存：外轨基础100分 · 每分钟1分 · 位置补分 '+this.number(row.score_parts.position)+'/0.5 · 合计 '+this.number(row.score)+'分\n'
+          :'旧版v1缓存：位置 '+this.number(row.score_parts.position)+'/60 · 持续 '+this.number(row.score_parts.persistence)+'/40 · 合计 '+this.number(row.score)+'分\n')
+        +(row.score_version===4?'04:00起连续计时及计数，09:30不清零；首次外轨为0分钟':'09:30重计时，首次外轨为0分钟；仅完整确认分钟')+'。排序仅用于选股\n'+this.gridLocation(row);
       if(Number.isFinite(row.boundary_distance))return '小区间边界距离 '+this.number(row.boundary_distance)+'个半宽\n'
         +'小区间 '+this.number(row.opening_low)+'–'+this.number(row.opening_high)+'，09:45锁定\n'
         +'最近目标：'+(row.boundary_target_side==='upper'?'上沿 ':'下沿 ')+this.number(row.boundary_target)+' · 价差 '+this.number(row.boundary_price_distance)+'\n'
@@ -720,9 +752,9 @@ const MarketRhythm = {
         <div v-if="rankingSort!=='opening_boundary'" class="rhythm-view-switch" role="group" aria-label="候选方向筛选"><button v-for="option in [{value:'mixed',label:'混合'},{value:'long',label:'只看多头'},{value:'short',label:'只看空头'}]" :key="option.value" type="button" :aria-pressed="rankingView===option.value" :class="{selected:rankingView===option.value}" @click="selectRanking(rankingSort,option.value)">{{ option.label }}</button></div>
         <button type="button" class="rhythm-refresh" title="刷新数据" aria-label="刷新数据" @click="refresh(true)">↻</button>
         </header>
-        <div class="rhythm-sort-switch" role="group" aria-label="趋势排序算法"><button v-for="option in sortOptions" :key="option.value" type="button" :aria-pressed="rankingSort===option.value" :disabled="!!frame?.ranking_cycle && option.value!=='position' && !frame.ranking_cycle.active_sortings.includes(option.value)" :title="option.value==='opening_boundary'?'开盘小区间确认后（09:45）可用':'按当前交易阶段提供完整榜单'" :class="{selected:rankingSort===option.value}" @click="selectRanking(option.value)">{{ option.label }}</button></div>
+        <div class="rhythm-sort-switch" role="group" aria-label="趋势排序算法"><button v-for="option in sortOptions" :key="option.value" type="button" :aria-pressed="rankingSort===option.value" :disabled="!sortEnabled(option.value)" :title="option.value==='opening_boundary'?'开盘小区间确认后（09:45）可用':'按当前交易阶段提供完整榜单'" :class="{selected:rankingSort===option.value}" @click="selectRanking(option.value)">{{ option.label }}</button></div>
         <div v-if="rankingSort==='position'&&rangeReferenceLabel" class="rhythm-message rhythm-compact-status" role="status" :title="rangeReferenceLabel">{{ rangeReferenceLabel }}</div>
-        <div v-if="rankingSort==='ema_vwap'" class="rhythm-message rhythm-compact-status" role="status">{{ emaVwapRankingAvailable?'外轨优先 · 位置60 / 持续40':'等待五分钟EMA9与确认分钟，需加载新版行情' }}</div>
+        <div v-if="rankingSort==='ema_vwap'" class="rhythm-message rhythm-compact-status" role="status">{{ emaVwapRankingLegacy?'旧版缓存 · 等待EMA9趋势保持v4':emaVwapRankingAvailable?'外轨优先 → 时间 → 2σ次数 → 位置':'等待五分钟EMA9与确认分钟，需加载新版行情' }}</div>
         <div v-if="rankingSort==='opening_boundary'" class="rhythm-message rhythm-compact-status" role="status">{{ boundaryRankingAvailable?'距边界越近越靠前 · 上下沿混合':'等待完整小区间与确认分钟，需加载新版行情' }}</div>
         <div v-if="rankingSort==='premarket_position'&&!premarketRankingAvailable" class="rhythm-message rhythm-compact-status" role="status">等待盘前区间与确认分钟，需加载新版行情</div>
         <div v-if="rankingSort==='dc_breakout'&&!dcRankingAvailable" class="rhythm-message rhythm-compact-status" role="status">等待DC（60）突破次数与位置排序，需加载新版行情</div>
@@ -735,9 +767,9 @@ const MarketRhythm = {
           <span class="rhythm-benchmark-kind">指</span><b>{{ ticker(row.symbol) }}</b><time>{{ row.confirmedAt ? clock(row.confirmedAt)+' ET' : '待确认' }}</time><span class="rhythm-rank-td" :class="'rhythm-td-'+row.tdState">{{ row.tdLabel }}</span>
         </div></div>
         <div v-if="positionOverflow" class="rhythm-message rhythm-compact-status" role="status">TV 未放入 {{ positionOverflow }} 只持仓</div>
-        <div v-if="visibleRankingRows.length" class="rhythm-rank-list" role="list"><div v-for="row in visibleRankingRows" :key="row.symbol" class="rhythm-rank-row" role="listitem" :class="[row.direction_sign===1?'rhythm-long':row.direction_sign===-1?'rhythm-short':'',{'rhythm-rank-selected':selected===row.symbol,'rhythm-held':row.isHeld,'rhythm-rank-dc':Number.isSafeInteger(row.dc_count)}]">
-          <button type="button" class="rhythm-rank-pick" :aria-label="'选中'+ticker(row.symbol)" :aria-pressed="selected===row.symbol" @click="choose(row.symbol)" :title="scoreDescription(row)+' · '+rowDescription(row)"><span class="rhythm-rank" :class="{'rhythm-rank-out':row.isHeld&&(row.rank||row.mixedRank)>10}" :title="rankTitle(row)">{{ row.rank || (row.mixedRank ? '混'+row.mixedRank : '—') }}</span><span><b class="rhythm-rank-name"><span>{{ ticker(row.symbol) }} <i>{{ row.isHeld ? (row.position.side==='long'?'持多':row.position.side==='short'?'持空':'持仓') : row.direction_sign===1?'多':row.direction_sign===-1?'空':row.tdCount==null?'待确认':'中性' }}</i></span><small v-if="Number.isFinite(row.ema_vwap_position)" :title="scoreDescription(row)">{{ signed(row.ema_vwap_position) }}σ · {{ row.outer?'外轨'+row.outside_minutes+'分钟':'轨内补位' }} · {{ number(row.score) }}分</small><small v-else-if="Number.isFinite(row.boundary_distance)" :title="scoreDescription(row)">{{ row.boundary_target_side==='upper'?'上沿':'下沿' }} {{ number(row.boundary_target) }} · 距{{ number(row.boundary_distance) }}</small><small v-else-if="Number.isSafeInteger(row.dc_count)" :title="scoreDescription(row)">DC {{ row.dc_count }}/10 · 位{{ signed(row.dc_position) }}{{ row.dc_count === 0 ? ' · 补位' : '' }}</small><small v-else-if="Number.isSafeInteger(row.st_count)" :title="scoreDescription(row)">ST {{ row.st_count>0?'+':'' }}{{ row.st_count }}根</small><small v-else-if="Number.isFinite(row.premarket_position)" :title="scoreDescription(row)">盘前 {{ signed(row.premarket_position) }}</small><small v-else-if="Number.isFinite(row.opening_position)" :title="scoreDescription(row)">{{ signed(row.opening_position) }}</small><span class="rhythm-rank-td" :class="'rhythm-td-'+row.tdState" :title="row.tdTitle">{{ row.tdLabel }}</span></b></span></button>
-          <button type="button" class="rhythm-open-order" :class="!row.isHeld ? (row.entryDirection===1?'rhythm-long':row.entryDirection===-1?'rhythm-short':'') : ''" :title="row.isHeld?'管理现有批次':'打开开仓卡片；按VWAP趋势方向交易，TD仅供参考'" :aria-label="ticker(row.symbol)+(row.isHeld?'管理持仓':'开仓')" @click="openRank(row)">{{ row.isHeld?'管理':row.entryDirection===1?'开多':row.entryDirection===-1?'开空':'开仓' }}</button>
+        <div v-if="visibleRankingRows.length" class="rhythm-rank-list" role="list"><div v-for="row in visibleRankingRows" :key="row.symbol" class="rhythm-rank-row" role="listitem" :class="[row.direction_sign===1?'rhythm-long':row.direction_sign===-1?'rhythm-short':'',{'rhythm-rank-selected':selected===row.symbol,'rhythm-held':row.isHeld,'rhythm-rank-dc':Number.isSafeInteger(row.dc_count),'rhythm-rank-ema':Number.isFinite(row.ema_vwap_position)}]">
+          <button type="button" class="rhythm-rank-pick" :aria-label="'选中'+ticker(row.symbol)" :aria-pressed="selected===row.symbol" @click="choose(row.symbol)" :title="scoreDescription(row)+' · '+rowDescription(row)"><span class="rhythm-rank" :class="{'rhythm-rank-out':row.isHeld&&(row.rank||row.mixedRank)>10}" :title="rankTitle(row)">{{ row.rank || (row.mixedRank ? '混'+row.mixedRank : '—') }}</span><span><b class="rhythm-rank-name"><span>{{ ticker(row.symbol) }} <i>{{ row.isHeld ? (row.position.side==='long'?'持多':row.position.side==='short'?'持空':'持仓') : row.direction_sign===1?'多':row.direction_sign===-1?'空':row.tdCount==null?'待确认':'中性' }}</i></span><small v-if="Number.isFinite(row.ema_vwap_position)" :title="scoreDescription(row)">{{ signed(row.ema_vwap_position) }}σ · {{ row.outer?'外轨'+row.outside_minutes+'分':'轨内补位' }}{{ row.score_version>=3?'':' · '+number(row.score)+'分' }}</small><small v-else-if="Number.isFinite(row.boundary_distance)" :title="scoreDescription(row)">{{ row.boundary_target_side==='upper'?'上沿':'下沿' }} {{ number(row.boundary_target) }} · 距{{ number(row.boundary_distance) }}</small><small v-else-if="Number.isSafeInteger(row.dc_count)" :title="scoreDescription(row)">DC {{ row.dc_count }}/10 · 位{{ signed(row.dc_position) }}{{ row.dc_count === 0 ? ' · 补位' : '' }}</small><small v-else-if="Number.isSafeInteger(row.st_count)" :title="scoreDescription(row)">ST {{ row.st_count>0?'+':'' }}{{ row.st_count }}根</small><small v-else-if="Number.isFinite(row.premarket_position)" :title="scoreDescription(row)">盘前 {{ signed(row.premarket_position) }}</small><small v-else-if="Number.isFinite(row.opening_position)" :title="scoreDescription(row)">{{ signed(row.opening_position) }}</small><small v-if="Number.isFinite(row.ema_vwap_position)&&row.score_version>=3" class="rhythm-rank-ema-count" :title="scoreDescription(row)">2σ {{ row.two_sigma_count }}/{{ row.two_sigma_samples }} · {{ number(row.score) }}分</small><span class="rhythm-rank-td" :class="'rhythm-td-'+row.tdState" :title="row.tdTitle">{{ row.tdLabel }}</span></b></span></button>
+          <button type="button" class="rhythm-open-order" :disabled="manualEntryPaused && !row.isHeld" :class="!row.isHeld ? (row.entryDirection===1?'rhythm-long':row.entryDirection===-1?'rhythm-short':'') : ''" :title="row.isHeld?'管理现有批次':manualEntryPaused?'手动开仓已暂停，请使用执行监控的EMA8预测回踩':'打开开仓卡片；按VWAP趋势方向交易，TD仅供参考'" :aria-label="ticker(row.symbol)+(row.isHeld?'管理持仓':manualEntryPaused?'手动开仓已暂停':'开仓')" @click="openRank(row)">{{ row.isHeld?'管理':manualEntryPaused?'已暂停':row.entryDirection===1?'开多':row.entryDirection===-1?'开空':'开仓' }}</button>
         </div></div>
         <div v-if="!visibleRankingRows.length" class="rhythm-track-empty">{{ positionsReady===false?'正在同步持仓':'等待持仓或有效趋势候选' }}</div>
         <details v-if="exclusionLabel || premarketExclusionLabel" class="rhythm-data-notes" aria-label="榜单数据说明">

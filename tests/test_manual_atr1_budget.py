@@ -13,8 +13,8 @@ from .test_manual_market_direction import manual_market
 
 @pytest.mark.parametrize('side', ['long', 'short'])
 @pytest.mark.parametrize('kind', ['market', 'vwap_limit'])
-@pytest.mark.parametrize('mode,multiple',[(None,2),('atr_1',1),('atr_2',2)])
-def test_800_budget_and_default_two_atr_recompute_share_count(manual_market, side, kind, mode, multiple):
+@pytest.mark.parametrize('mode,multiple',[(None,1),('atr_1',1),('atr_2',2)])
+def test_800_budget_and_default_one_atr_recompute_share_count(manual_market, side, kind, mode, multiple):
     c = manual_market
     stamp = c.data['bar']['time']
     c.data['bar'].update(low=99, high=101)
@@ -23,7 +23,7 @@ def test_800_budget_and_default_two_atr_recompute_share_count(manual_market, sid
     c.app.order_mgr.manual_entry_admission = c.app.research.check_manual_entry
     request = LimitStopOrderRequest(symbol='NASDAQ:NVDA', side=side, entry_mode='rhythm_atr',
         limit_type=kind, limit_px=1, stop_px=1, **({'manual_stop_mode':mode} if mode else {}))
-    assert request.manual_stop_mode == (mode or 'atr_2')
+    assert request.manual_stop_mode == (mode or 'atr_1')
     assert run(c.app.trading.api_place_limit_stop(request))['ok']
     sent = c.place.await_args.kwargs
     reference = sent['limit_px']
@@ -35,7 +35,7 @@ def test_800_budget_and_default_two_atr_recompute_share_count(manual_market, sid
     risk = sent['qty'] * abs(reference - sent['stop_px'])
     assert sent['risk_usd'] == config.RISK_PER_TRADE_USD == 800
     assert 0 < risk <= 800
-    assert sent['atr_mult'] == multiple and config.MANUAL_STOP_ATR_MULT == 2
+    assert sent['atr_mult'] == multiple and config.MANUAL_STOP_ATR_MULT == 1
     metadata = sent['signal_snapshot']
     assert metadata['stop_source'] == f'market_{multiple}atr_outside_bar'
     assert metadata['stop_atr_multiple'] == multiple

@@ -65,7 +65,7 @@ def test_manual_direction_mirrors_stop_and_retains_real_st(manual_market, side, 
     assert snapshot["range_direction_confirmed"] is True
     assert snapshot["manual_market_side"] == side
     assert snapshot["market_direction_st_1m"]["direction"] == st
-    assert snapshot["stop_source"] == "market_2atr_outside_bar"
+    assert snapshot["stop_source"] == "market_1atr_outside_bar"
     decision = next(call.kwargs for call in case.events.call_args_list
                     if call.args[0] == "manual_entry_decision")
     assert decision["range_direction_confirmed"] is True

@@ -1,5 +1,7 @@
 > 2026-12-01更新：普通实盘切换为一分钟确认K线、本地五分钟与日参考聚合、按需Quote执行。指标不消费Quote；原始审计保留。当前边界见[一分钟基础行情与报价](MINUTE_SOURCE_AND_QUOTES.md)，下文冲突描述作为历史。
 
+2026-12-05：`ema9_pullback`当前显示名称为**EMA8**，Pine版本2.1、默认五分钟EMA8预测，沿用确认增量生成五分钟内固定目标，见[预测回踩](EMA9_PULLBACK_2ATR.md)。可选`Quote_EMA/Quote_EMA_Period`记录预测均线和周期；兼容`EMA_9`仍是真实EMA9，不改变独立榜单／手动限价。显式下一周期计划增加可选`Quote_Next_Entry_Price`：存在时用于下一计划的入场风险参考，缺省仍沿原`Quote_Next_Touch_Price`；只在当前周期真正收盘后提升，不提前消费下一计划。新增预测依据使用可选`quote_`字段并随目标同步提升，真实EMA输出及原六项标准接口保留。
+
 2026-12-01触线扩展：五项核心属性继续保留。分钟内触线执行另由模型声明 `quote_trigger.version=1`，Pine导出 `Quote_Touch_Price`、`Quote_Long_Ready`、`Quote_Short_Ready`；需要在新五分钟开始时立即提供计划的模型还须导出明确的下一周期计划。方向、目标价和止损仍由Pine计算，Quote只供执行适配器检查触价。不能仅凭原五项属性就承诺新的分钟内触发方式；收盘入场等其他触发必须单独扩展执行契约。历史源码缺少新增辅助plot可继续回放，不据此宣称已支持Quote触线。
 
 # Pine 策略模型长期开发规范

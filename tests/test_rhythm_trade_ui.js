@@ -186,10 +186,11 @@ function setup(storage={}){
   const ui={...options.data(),...options.methods,equity:100000,riskUsd:500,
     market:{[symbol]:{bar:{time:minute,close:100,low:99,high:101},ts_c:{atr:2},ts:{atr:50,ema_9:99},price_observed_at:now,
       market_1m:{bar_c:{time:minute-60}},candidate_st_1m_c:{version:1,time:minute-60,price:98,direction:1,atr_period:10,multiplier:3,interval_seconds:60,session:'regular'}}},
-    status:{candidate_beta_filter_version:1,intelligent_exit_version:2,candidate_protection_live_version:1,candidate_order_policy_version:1,max_order_qty:100000,manual_stop_modes:['atr_1','vwap_sigma'],connected:true,market_running:true,market_stale:false,total_risk_usd:0,long_risk_usd:0,short_risk_usd:0,max_total_risk_usd:2200,max_direction_risk_usd:1100},lots:[],tvShow:s=>charts.push(s),
+    status:{candidate_beta_filter_version:1,intelligent_exit_version:2,candidate_protection_live_version:1,candidate_order_policy_version:1,max_order_qty:100000,manual_stop_modes:['atr_1','atr_2','vwap_sigma'],connected:true,market_running:true,market_stale:false,total_risk_usd:0,long_risk_usd:0,short_risk_usd:0,max_total_risk_usd:2200,max_direction_risk_usd:1100},lots:[],tvShow:s=>charts.push(s),
     $message:{success(){},warning(){},error(e){throw Error(e);}},tradeHeaders:()=>({}),checkWrite403(){},
     confirmSlowMarketEntry:async()=>true};
   // Existing tests isolate their original gates; the new filter has explicit coverage below.
+  ui.manualEntryPaused=false; // Legacy card contracts remain testable; paused UI has its own coverage.
   ui.slots[0].vwapOutsideOnly=false;
   // Existing ATR scenarios choose ATR explicitly; the default sigma is covered below.
   ui.slots[0].stopMode='atr_1';
@@ -669,22 +670,25 @@ test('EMA9 limit with ATR does not depend on VWAP rails and changing type during
  await ui.placeOrder(row);assert.equal(requests.length,0);
 });
 
-test('new manual cards default to one sigma with mirrored risk sizing and submit that exact stop mode',async()=>{
+test('new manual cards default to one ATR with mirrored 800-dollar sizing and submit that exact stop mode',async()=>{
  for(const side of ['long','short'])for(const orderType of ['MKT','LMT']){
   const {ui,symbol,options,requests}=setup();userSideManual(ui,symbol);
   const slot=ui.slots[0],fresh=options.data().slots[0];
-  assert.equal(fresh.stopMode,'vwap_sigma');slot.stopMode=fresh.stopMode;slot.orderType=orderType;
-  ui.market[symbol].bar.low=90;ui.market[symbol].bar.high=110;
+  assert.equal(fresh.stopMode,'atr_1');slot.stopMode=fresh.stopMode;slot.orderType=orderType;
+  ui.status.risk_per_trade_usd=800;ui.riskUsd=800;ui.market[symbol].bar.low=99;ui.market[symbol].bar.high=101;
   ui.manualEntryCandidates.rows[0].sigma=1.25;
   ui.setManualEntrySide(0,side);
   let row=ui.calcSlot(slot);assert(row.ready,row.blockReason);
-  assert.equal(row.stopPx,row.limitPx+(side==='long'?-1.25:1.25));
-  assert.equal(row.qty,400);assert.equal(row.risk,500);
+  const atrStop=row.limitPx+(side==='long'?-2:2);
+  const outside=side==='long'?98.99:101.01;
+  assert.equal(row.stopPx,side==='long'?Math.min(atrStop,outside):Math.max(atrStop,outside));
+  assert.equal(row.qty,Math.floor(800/Math.abs(row.limitPx-row.stopPx)));
+  assert(row.risk>0&&row.risk<=800);
   delete slot.stopMode; // A missing draft field uses the same page default.
-  row=ui.calcSlot(slot);assert(row.ready,row.blockReason);assert.equal(row.manualStopMode,'vwap_sigma');
+  row=ui.calcSlot(slot);assert(row.ready,row.blockReason);assert.equal(row.manualStopMode,'atr_1');
   await ui.placeOrder(row);
-  assert.equal(requests.length,1);assert.equal(requests[0].body.manual_stop_mode,'vwap_sigma');
-  slot.stopMode='atr_1';assert.equal(ui.calcSlot(slot).manualStopMode,'atr_1');
+  assert.equal(requests.length,1);assert.equal(requests[0].body.manual_stop_mode,'atr_1');
+  slot.stopMode='atr_2';assert.equal(ui.calcSlot(slot).manualStopMode,'atr_2');
  }
 });
 

@@ -169,7 +169,7 @@ class IBKRGateway:
             self._heartbeat_task = None
         self.ib = IB()
         self.ib.errorEvent += self._on_error
-        self.ib.disconnectedEvent += self._on_disconnect
+        self.ib.disconnectedEvent += functools.partial(self._on_disconnect, self.ib)
         if self.on_stop_update is not None:
             self.ib.openOrderEvent += self.on_stop_update
             self.ib.orderStatusEvent += self.on_stop_update
@@ -220,8 +220,10 @@ class IBKRGateway:
                 pass
         self._connected = False
 
-    def _on_disconnect(self) -> None:
+    def _on_disconnect(self, ib=None) -> None:
         """ib_async disconnectedEvent：socket 断开即时触发（毫秒级）。"""
+        if ib is not None and ib is not self.ib:
+            return  # A retired session must not disconnect its replacement.
         if self._connected:
             self._connected = False
             logger.warning("IBKR 连接断开（disconnectedEvent）")
@@ -231,6 +233,8 @@ class IBKRGateway:
 
     def _start_reconnect(self) -> None:
         """启动重连任务（幂等）。"""
+        if not self.auto_reconnect or not getattr(self, "_control_allowed", True):
+            return
         if self._reconnect_task and not self._reconnect_task.done():
             return
         self._reconnect_task = asyncio.create_task(self._reconnect_loop())
@@ -255,16 +259,34 @@ class IBKRGateway:
         while True:
             await asyncio.sleep(2.0)
             if not self._connected:
-                continue
+                self._start_reconnect()
+                return
+            ib = self.ib
             try:
                 # reqCurrentTime 应用层探测：能检测 socket 未断但 TWS 卡死的情况
-                t = await asyncio.wait_for(self.ib.reqCurrentTimeAsync(), timeout=3.0)
-                self.ibkr_time = t.timestamp() if t else 0.0   # 记录 IBKR 服务器时钟
-            except Exception:
+                t = await asyncio.wait_for(ib.reqCurrentTimeAsync(), timeout=3.0)
+                if ib is not self.ib:
+                    return
+                if t is None:
+                    raise RuntimeError("IBKR 心跳未返回服务器时间")
+                self.ibkr_time = t.timestamp()   # 记录 IBKR 服务器时钟
+            except Exception as error:
+                if ib is not self.ib:
+                    return
                 if self._connected:
                     self._connected = False
-                    logger.warning("IBKR 心跳超时，判定断线")
+                    logger.warning("IBKR 心跳失败 clientId=%d，关闭旧连接并重连: %s: %s",
+                                   self.client_id, type(error).__name__, error)
                     self._notify_disconnect()
+                # Socket-level disconnectedEvent need not arrive after a probe
+                # timeout. Explicitly release this clientId, then recover through
+                # the ordinary connection/reconciliation path; never resend orders.
+                try:
+                    ib.disconnect()
+                except Exception:
+                    logger.exception("IBKR 关闭失效连接失败 clientId=%d", self.client_id)
+                self._start_reconnect()
+                return
 
     def _notify_disconnect(self) -> None:
         if self.disconnect_callback:

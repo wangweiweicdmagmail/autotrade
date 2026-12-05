@@ -36,7 +36,7 @@
     {
       "id": "ema9_pullback",
       "event_driven_entry": true,
-      "name": "EMA9回踩 · 2ATR",
+      "name": "EMA8",
       "indicator_id": "local:ema9_pullback",
       "local_only": true,
       "realtime_key": "e9pb",
@@ -65,7 +65,21 @@
         "short_direction": "Short_Direction",
         "quote_touch_price": "Quote_Touch_Price",
         "quote_long_ready": "Quote_Long_Ready",
-        "quote_short_ready": "Quote_Short_Ready"
+        "quote_short_ready": "Quote_Short_Ready",
+        "quote_prediction_factor": "Quote_Prediction_Factor",
+        "quote_prediction_base": "Quote_Prediction_Base",
+        "quote_prediction_previous": "Quote_Prediction_Previous",
+        "quote_ema": "Quote_EMA",
+        "quote_ema_period": "Quote_EMA_Period",
+        "quote_next_direction": "Quote_Next_Direction",
+        "quote_next_touch_price": "Quote_Next_Touch_Price",
+        "quote_next_entry_price": "Quote_Next_Entry_Price",
+        "quote_next_long_stop": "Quote_Next_Long_Stop",
+        "quote_next_short_stop": "Quote_Next_Short_Stop",
+        "quote_next_long_ready": "Quote_Next_Long_Ready",
+        "quote_next_short_ready": "Quote_Next_Short_Ready",
+        "quote_next_prediction_base": "Quote_Next_Prediction_Base",
+        "quote_next_prediction_previous": "Quote_Next_Prediction_Previous"
       },
       "fields": {
         "entry_signal": "entry_signal",
@@ -78,6 +92,7 @@
       "quote_trigger": {
         "version": 1,
         "kind": "pullback",
+        "fixed_window": true,
         "reanchor_stops": true
       }
     },

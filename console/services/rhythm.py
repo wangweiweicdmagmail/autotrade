@@ -122,7 +122,7 @@ def _cohort_reason(frame):
     return ''
 
 
-def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None):
+def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None, allow_legacy_ema=False):
     """One acceptance contract shared by the API and execution admission reader."""
     as_of = frame.get('as_of')
     if (isinstance(as_of, bool) or not isinstance(as_of, (int, float))
@@ -168,12 +168,16 @@ def _batch_reason(frame, expected_symbols=None, *, now=None, market_session=None
     if cohort_reason:
         return cohort_reason
     variants=frame.get('sortings') or {}
+    if adaptive and premarket and 'ema_vwap' not in variants and not allow_legacy_ema:
+        return '等待盘前EMA9趋势保持v4完整批次，旧版缓存仅供查看'
     for key, variant in variants.items():
         score=variant.get('scoring') or {}
         if score.get('pending'):
             names=', '.join(str(r.get('symbol','未知')) for r in score['pending'][:4])
             label={'st_consistency':'ST同向计数','dc_breakout':'DC持续突破','premarket_position':'盘前高低点','opening_boundary':'小区间边界','ema_vwap':'EMA9／VWAP'}[key]
             return f"{label} {score.get('ready',0)}/{score.get('eligible',0)}，等待 {names}"
+        if key == 'ema_vwap' and score.get('version') in (1, 2, 3) and not allow_legacy_ema:
+            return '等待EMA9趋势保持v4完整批次，旧版缓存仅供查看'
     return ''
 
 
@@ -357,13 +361,17 @@ class MarketRhythmReader:
             self._restored=True
             return
         # Keep verified old-universe evidence for display, without granting entry.
-        if _batch_reason(frame, now=saved.get('accepted_at')):
+        if _batch_reason(frame, now=saved.get('accepted_at'), allow_legacy_ema=True):
             raise ValueError('已接纳榜单快照不完整')
         self._display_cache, self._display_cache_id = frame, identity
         self._display_cache_at = saved.get('accepted_at')
         self._loaded_from_disk = True
         if ((self.expected_symbols is None or set(frame.get('universe') or frame['series']) == self.expected_symbols)
                 and (self.market_session is None or score.get('stock_session') == self.market_session)
+                and ((frame.get('sortings') or {}).get('ema_vwap', {}).get('scoring') or {}).get('version') not in (1, 2, 3)
+                and not (score.get('model') == SESSION_RANGE_MODEL
+                    and (frame.get('ranking_cycle') or {}).get('phase') == 'premarket'
+                    and 'ema_vwap' not in (frame.get('sortings') or {}))
                 and (not self.adaptive_required or score.get('model') == SESSION_RANGE_MODEL)):
             self._accepted, self._accepted_id = frame, identity
             self._accepted_at = saved.get('accepted_at')

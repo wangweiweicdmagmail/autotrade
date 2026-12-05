@@ -61,6 +61,7 @@ function harness(side = 'long') {
     tradeHeaders: () => ({}), checkWrite403() {},
   };
   // These legacy ST/range scenarios explicitly exercise the ATR option.
+  ui.manualEntryPaused=false;
   ui.slots[0].stopMode='atr_1';
   for (const [name, getter] of Object.entries(options.computed)) {
     Object.defineProperty(ui, name, { get: () => getter.call(ui), configurable: true });

@@ -495,6 +495,7 @@ test('native six-pane focus and eight-pane candidate targets retain their separa
   const emitted=[];
   const ui={...MarketRhythm.data(),active:true,frame:{day:'2026-11-18',as_of:OPEN+60,coverage:{total:12,aligned:12,missing:[]},ranks:rows,tracks:[{symbol:'CAPITALCOM:NAS100',is_beta:true},{symbol:'CAPITALCOM:SPX500',is_beta:true},...rows]},
     ...MarketRhythm.methods,refresh:()=>{},$emit:(...args)=>emitted.push(args)};
+  ui.rankingSort='position'; // This fixture intentionally contains only the original position board.
   for(const key of ['positions','sourceTracks','rows','tracks','tvSymbols','focusSymbols','gridKey'])Object.defineProperty(ui,key,{get:()=>MarketRhythm.computed[key].call(ui)});
   ui.reconcileDisplay();
   assert.equal(ui.windowMinutes,390);
@@ -813,6 +814,7 @@ test('portfolio-first TV maps agree with the displayed slots and wait for the fi
  const {MarketRhythm}=require('../console/static/market-rhythm'),emitted=[];
  const ui={...MarketRhythm.data(),...MarketRhythm.methods,active:true,positionsReady:false,lots:[],
   frame:{...rankedFrame(rankedSymbols),tracks:[]},$emit:(...e)=>emitted.push(e)};
+ ui.rankingSort='position';
  for(const key of ['positions','sourceTracks','rows','tvSymbols','focusSymbols','gridKey'])Object.defineProperty(ui,key,{get:()=>MarketRhythm.computed[key].call(ui)});
  ui.reconcileDisplay();ui.publishGrid();assert.equal(ui.displayState,null);assert.equal(emitted.length,0);
  ui.lots=['NASDAQ:X','NASDAQ:Y','NASDAQ:S7'].map((symbol,i)=>({symbol,state:'ACTIVE',filled_qty:10,side:'long',entry_time:i+1}));
@@ -843,6 +845,7 @@ test('visible minute ranking reorders independently of ten-minute TV seats and r
  const {MarketRhythm}=require('../console/static/market-rhythm');
  const ui={...MarketRhythm.data(),...MarketRhythm.methods,positionsReady:true,lots:[],market:{},
   frame:rankedFrame(rankedSymbols),trader:'isolated'};
+ ui.rankingSort='position';
  for(const key of ['positions','sourceTracks','rows','rankingRows','tvSymbols','focusSymbols','gridKey'])
   Object.defineProperty(ui,key,{get:()=>MarketRhythm.computed[key].call(ui)});
  ui.reconcileDisplay();const seats=ui.rows.map(r=>r.symbol),key=ui.gridKey;
@@ -864,6 +867,7 @@ test('held stocks remain pinned while all ten current candidates keep their real
  const ui={...MarketRhythm.data(),...MarketRhythm.methods,positionsReady:true,
   lots:[{symbol:'NASDAQ:HELD',state:'ACTIVE',filled_qty:5,side:'long',entry_time:1}],market:{},
   frame:{...rankedFrame(rankedSymbols),rank_positions:{mixed:{'NASDAQ:HELD':17}}}};
+ ui.rankingSort='position';
  for(const key of ['positions','sourceTracks','rows','rankingRows'])Object.defineProperty(ui,key,{get:()=>MarketRhythm.computed[key].call(ui)});
  ui.reconcileDisplay();assert.equal(ui.rows.length,10);assert.equal(ui.rankingRows.length,11);
  assert.equal(ui.rankingRows[0].symbol,'NASDAQ:HELD');assert.equal(ui.rankingRows[0].rank,17);
@@ -1022,6 +1026,7 @@ test('side filters sync both TV layouts and carry the selected view on manual op
  const emitted=[],ui={...MarketRhythm.data(),...MarketRhythm.methods,active:true,frame,lots:[],positionsReady:true,market:{},now:at+5,
   directionSnapshot:{rows:{'NASDAQ:L':{version:1,source:'confirmed_vwap_direction_v1',id:'live-L',known:true,ready:true,close:100,vwap:101,direction:-1,
    bar_time:at-60,confirmed_at:at,quote_bar_time:at,observed_at:at+1}}},tdSnapshot:{rows:{}},$emit:(...args)=>emitted.push(args)};
+ ui.rankingSort='position';
  for(const [name,get]of Object.entries(MarketRhythm.computed))Object.defineProperty(ui,name,{get:()=>get.call(ui)});
  ui.displayState=rhythmDisplaySlots(null,frame,[]);
  assert.deepEqual(ui.rankingRows.map(r=>r.symbol),['NASDAQ:A','NASDAQ:B']);
@@ -1077,7 +1082,7 @@ test('ranking entry opens a card regardless of TD sign, missing TD or direction 
  const row=MarketRhythm.computed.rankingRows.call(ui)[0];assert.equal(row.entryDirection,0);
  MarketRhythm.methods.openRank.call(ui,row);assert.equal(events.at(-1)[0],'open');
  const button=MarketRhythm.template.match(/<button[^>]*class="rhythm-open-order"[\s\S]*?<\/button>/)[0];
- assert(!button.includes(':disabled'));assert(!button.includes('待确认'));
+ assert(button.includes(':disabled="manualEntryPaused && !row.isHeld"'));assert(!button.includes('待确认'));
  assert(button.includes('TD仅供参考'));
 });
 

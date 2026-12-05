@@ -55,7 +55,7 @@ test('new board shares a complete minute and does not change original boards; un
  const record=rankingRecord(f);assert(record.context['NASDAQ:AAA'].premarket_position);assert(record.sortings.premarket_position);
 });
 test('UI hides ST switch, exposes the new three views and preserves the shared snapshot and physical slots',async()=>{
- assert.deepEqual(RHYTHM_SORT_OPTIONS.map(o=>o.value),['position','premarket_position','dc_breakout','opening_boundary','ema_vwap']);
+ assert.deepEqual(RHYTHM_SORT_OPTIONS.map(o=>o.value),['ema_vwap','position','premarket_position','dc_breakout','opening_boundary']);
  assert.equal(MarketRhythm.computed.sortOptions(),RHYTHM_SORT_OPTIONS);
  const excluded=Array.from({length:20},(_,i)=>({symbol:'NASDAQ:S'+i,reason:'premarket_no_bars'}));
  const ctx={rankingSort:'premarket_position',frame:{sortings:{premarket_position:{scoring:{excluded}}}},ticker:s=>s};

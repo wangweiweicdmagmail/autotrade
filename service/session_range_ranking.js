@@ -15,7 +15,7 @@ function sessionRangeState(asOf){
   reference_kind:asOf<opening+900?'premarket':'opening15',
   reference_status:asOf<opening?'forming':asOf<opening+900?'locked_premarket':'locked_opening15',
   switch_at:opening+900,phase:premarket?'premarket':'regular',
-  active_sortings:premarket?['premarket_position']:asOf<opening+900
+  active_sortings:premarket?['premarket_position','ema_vwap']:asOf<opening+900
    ?['st_consistency','dc_breakout','premarket_position','ema_vwap']
    :['st_consistency','dc_breakout','premarket_position','opening_boundary','ema_vwap']};
 }

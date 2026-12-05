@@ -44,9 +44,9 @@ def test_default_matches_config(app):
     limit, stop, breakout, bar, atr = app.trading._midpoint_prices(DATA, "long")
     assert (limit, stop) == (100.0, 98.0)
     limit, stop = app.trading._market_prices(DATA, "long", now=NOW)
-    assert stop == 96.0
+    assert stop == 98.0
     limit, stop = app.trading._market_prices(DATA, "short", now=NOW)
-    assert stop == 104.0
+    assert stop == 102.0
     app.signals._fvg_events.append({"symbol": "NASDAQ:NVDA", "side": "long",
                             "top": 100.0, "bottom": 99.0})
     limit, stop = app.trading._fvg_chase_prices(DATA, "long", "NASDAQ:NVDA")
@@ -54,7 +54,7 @@ def test_default_matches_config(app):
 
 
 def test_post_1_5x_reprices_immediately(app):
-    """全局倍数调整影响中点和追价，手动市价单固定用 2×ATR 加 K 线边界。"""
+    """全局倍数调整影响中点和追价，手动市价单默认用 1×ATR 加 K 线边界。"""
     data2 = {
         "bar": {"time": NOW.timestamp(), "close": 100.0, "high": 100.5, "low": 99.5},
         "bar_c": {"high": 101.0, "low": 96.0, "time": 1700000000},
@@ -66,8 +66,8 @@ def test_post_1_5x_reprices_immediately(app):
                             "top": 100.0, "bottom": 99.0})
     # 默认 1.0× 基线
     assert app.trading._midpoint_prices(data2, "long")[1] == 96.5
-    assert app.trading._market_prices(data2, "long", now=NOW)[1] == 96.0
-    assert app.trading._market_prices(data2, "short", now=NOW)[1] == 104.0
+    assert app.trading._market_prices(data2, "long", now=NOW)[1] == 98.0
+    assert app.trading._market_prices(data2, "short", now=NOW)[1] == 102.0
     assert app.trading._fvg_chase_prices(data2, "long", "NASDAQ:NVDA")[1] == 98.0
 
     r = run(app.settings.api_update_settings(schemas.SettingsRequest(stop_atr_mult=1.5),
@@ -75,8 +75,8 @@ def test_post_1_5x_reprices_immediately(app):
     assert r["ok"] and r["stop_atr_mult"] == 1.5
     assert run(app.settings.api_get_settings())["stop_atr_mult"] == 1.5
     assert app.trading._midpoint_prices(data2, "long")[1] == 96.0    # 钳制上限 3.0
-    assert app.trading._market_prices(data2, "long", now=NOW)[1] == 96.0
-    assert app.trading._market_prices(data2, "short", now=NOW)[1] == 104.0
+    assert app.trading._market_prices(data2, "long", now=NOW)[1] == 98.0
+    assert app.trading._market_prices(data2, "short", now=NOW)[1] == 102.0
     assert app.trading._fvg_chase_prices(data2, "long", "NASDAQ:NVDA")[1] == 97.0
 
 
@@ -88,7 +88,7 @@ def test_snapshot_carries_value(app):
     assert snap["status"]["stop_atr_mult"] == 1.5
     assert snap["status"]["manual_market_st_interval_seconds"] == 60
     assert snap["status"]["manual_stop_modes"] == ["atr_1", "atr_2", "vwap_sigma"]
-    assert snap["status"]["manual_stop_atr_multiple"] == 2
+    assert snap["status"]["manual_stop_atr_multiple"] == 1
     assert snap["status"]["manual_profit_breakeven_r"] == 1
     assert snap["status"]["max_order_position_pct"] == 140
     assert snap["status"]["max_symbol_total_position_pct"] == 0
@@ -141,7 +141,7 @@ def test_manual_market_order_uses_current_one_minute_st(app, monkeypatch):
     assert "1 分钟 ST方向=1" in mismatch.value.detail["msg"]
     assert submit("long")["ok"]
     kwargs = place.await_args.kwargs
-    assert kwargs["stop_px"] == 96.0
+    assert kwargs["stop_px"] == 98.0
     assert kwargs["signal_snapshot"]["market_direction_st_1m"] == {
         "time": minute - 60, "direction": 1, "confirmed": True,
     }
@@ -149,7 +149,7 @@ def test_manual_market_order_uses_current_one_minute_st(app, monkeypatch):
     data["vwap_pullback_c"]["time"] -= 60
     assert submit("short")["ok"]
     kwargs = place.await_args.kwargs
-    assert kwargs["stop_px"] == 104.0
+    assert kwargs["stop_px"] == 102.0
     assert kwargs["signal_snapshot"]["market_direction_st_1m"] == {
         "time": minute, "direction": -1, "confirmed": False,
     }

@@ -22,6 +22,7 @@ function rankingRecord(frame){
   const context=Object.fromEntries(symbols.map(symbol=>{
     const series=frame.series?.[symbol],points=series?.points||[];
     return [symbol,{issue:series?.issue||null,point:points.findLast(p=>p[0]+60<=frame.as_of)||null,source:series?.source||null,
+      ...(series?.ema_vwap_points?{ema_vwap_points_sha256:digest(series.ema_vwap_points)}:{}),
       ...(series?.ema9_5m?{ema9_5m:series.ema9_5m}:{}),...(series?.ema_vwap?{ema_vwap:series.ema_vwap}:{}),...(series?.opening_position?{opening_position:series.opening_position}:{}),...(series?.beta_ema9?{beta_ema9:series.beta_ema9}:{}),...(series?.st_consistency?{st_consistency:series.st_consistency}:{}),...(series?.dc_breakout?{dc_breakout:series.dc_breakout}:{}),...(series?.premarket_position?{premarket_position:series.premarket_position}:{})}];
   }));
   const payload={...(frame.ranking_cycle?{ranking_cycle:frame.ranking_cycle}:{}),day:frame.day,as_of:frame.as_of,scoring:s,coverage:c,ranks:frame.ranks,...(frame.rankings?{rankings:frame.rankings}:{}),...(frame.sortings?{sortings:frame.sortings}:{}),context,

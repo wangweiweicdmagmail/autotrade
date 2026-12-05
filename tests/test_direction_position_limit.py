@@ -337,7 +337,7 @@ def test_production_direction_budget_allows_two_800_additions_and_blocks_a_third
         mgr=manager(tmp_path,direction_limit=config.RISK_MAX_DIRECTION_POSITIONS,
             single_direction_only=config.RISK_SINGLE_DIRECTION_ONLY,direction_risk=config.RISK_MAX_DIRECTION_RISK_USD)
         from dataclasses import replace
-        mgr._risk.cfg=replace(mgr._risk.cfg,max_total_risk_usd=config.RISK_MAX_TOTAL_RISK_USD)
+        mgr._risk.cfg=replace(mgr._risk.cfg,max_total_risk_usd=config.RISK_MAX_TOTAL_RISK_USD,per_trade_usd=config.RISK_PER_TRADE_USD)
         stop=lambda price:price-10 if side=='long' else price+10
         lots=[]
         for i in range(2):

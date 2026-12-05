@@ -3,6 +3,8 @@ const {randomUUID,createHash}=require('node:crypto');
 const {loadPineModels}=require('./pine_models');
 const {getDefinition}=require('./pinets_runtime');
 const models=loadPineModels();
+// Numerical equality only, not a tick-sized early-entry allowance.
+const atOrBelow=(a,b)=>a<=b||Math.abs(a-b)<=8*Number.EPSILON*Math.max(1,Math.abs(a),Math.abs(b));
 const calculations=new Map(models.filter(m=>m.quote_trigger).map(model=>{
   const definition=getDefinition(model.id),hash=value=>createHash('sha256').update(value).digest('hex');
   return [model.id,{engine:'pinets',pinets_version:require('../package-lock.json').packages['node_modules/pinets'].version,
@@ -28,11 +30,12 @@ function executionView(row,quote,previous){
     const target=basis.quote_touch_price;
     const liveBasis=basis.indicator_basis_time??basis.time;
     const knownAt=basis.indicator_known_at??liveBasis;
-    const sameWindow=Math.floor(liveBasis/seconds)*seconds===time||liveBasis+seconds===time;
+    const sameWindow=config.fixed_window===true?basis.time===time:
+      Math.floor(liveBasis/seconds)*seconds===time||liveBasis+seconds===time;
     const fresh=previous&&quote.price_time>=previous.price_time&&quote.price_time-previous.price_time<=15;
     if(sameWindow&&fresh&&target>0&&quote.price_time>=knownAt){
-      let long=basis.quote_long_ready===1&&previous.price>=target&&quote.price<=target;
-      let short=basis.quote_short_ready===1&&previous.price<=target&&quote.price>=target;
+      let long=basis.quote_long_ready===1&&atOrBelow(target,previous.price)&&atOrBelow(quote.price,target);
+      let short=basis.quote_short_ready===1&&atOrBelow(previous.price,target)&&atOrBelow(target,quote.price);
       if(config.require_open_side){
         const candle=seconds===60?result.market_1m?.bar:result.bar;
         long=long&&candle?.candle_extremes_valid!==false&&candle?.open>=target;

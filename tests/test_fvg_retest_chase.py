@@ -220,10 +220,10 @@ def test_chase_atr_missing_rejected(app):
 @pytest.mark.parametrize(("side", "hour", "minute", "atr", "stop"), [
     ("long", 9, 30, 0.1, 99.69),
     ("short", 9, 30, 0.15, 100.31),
-    ("long", 9, 30, 0.5, 99.0),
+    ("long", 9, 30, 0.5, 99.5),
     ("long", 9, 30, None, 99.69),
     ("short", 9, 35, None, 100.31),
-    ("long", 9, 40, 2.0, 96.0),
+    ("long", 9, 40, 2.0, 98.0),
     ("long", 12, 0, 0.1, 99.69),
     ("short", 18, 5, 0.1, 100.31),
 ])
@@ -258,7 +258,7 @@ def test_manual_market_stop_outside_current_bar(app, monkeypatch, side, hour, mi
     call = app.order_mgr.place_calls[-1]
     assert call["stop_px"] == stop
     assert call["risk_ref_px"] == 100
-    assert call["signal_snapshot"].get("stop_source") == "market_2atr_outside_bar"
+    assert call["signal_snapshot"].get("stop_source") == "market_1atr_outside_bar"
     market[SYM_L]["bar"]["time"] -= 300
     with pytest.raises(app.HTTPException, match="当前 5 分钟 K 线"):
         run(app.trading.api_place_limit_stop(req))

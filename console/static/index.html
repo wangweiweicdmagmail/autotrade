@@ -7,9 +7,9 @@
   <link rel="icon" href="data:," />
   <link rel="stylesheet" href="https://unpkg.com/element-plus@2.9.1/dist/index.css" />
   <link rel="stylesheet" href="https://unpkg.com/element-plus@2.9.1/theme-chalk/dark/css-vars.css" />
-  <link rel="stylesheet" href="/static/style.css?v=ema9-touch-alert-v1" />
+  <link rel="stylesheet" href="/static/style.css?v=ema9-entry-ui-v1" />
   <link rel="stylesheet" href="/static/vwap-distribution.css?v=vwap-display-grace" />
-  <link rel="stylesheet" href="/static/market-rhythm.css?v=symbol-close-v1" />
+  <link rel="stylesheet" href="/static/market-rhythm.css?v=ema9-vwap-default-v4" />
   <link rel="stylesheet" href="/static/research-review.css?v=1" />
 </head>
 <body>
@@ -19,9 +19,9 @@
       <div class="brand">
         <div class="brand-line">
           <span class="logo">autotrade</span>
-          <button class="deck-toggle-btn" @click="deckCollapsed = !deckCollapsed"
-                  :title="deckCollapsed ? '展开手动交易' : '收起手动交易'">手动交易 {{ deckCollapsed ? '▶' : '◀' }}</button>
-          <span class="sub">交易控制台 · 5M 实时 · 市价/限价 + STOP 保护单</span>
+          <button class="deck-toggle-btn" :disabled="manualEntryPaused" @click="deckCollapsed = !deckCollapsed"
+                  :title="manualEntryPaused ? '请在执行监控中启动 EMA8预测回踩策略' : (deckCollapsed ? '展开手动交易' : '收起手动交易')">{{ manualEntryPaused ? '手动开仓已暂停' : '手动交易 ' + (deckCollapsed ? '▶' : '◀') }}</button>
+          <span class="sub">{{ manualEntryPaused ? 'EMA8预测回踩 · 策略入场' : '交易控制台 · 5M 实时 · 市价/限价 + STOP 保护单' }}</span>
         </div>
         <el-button v-if="traderName === 'master'" size="small" type="danger" plain
                    class="shutdown-btn" :loading="systemClosing" @click="confirmShutdown">关闭系统</el-button>
@@ -62,6 +62,7 @@
         </div>
         <div class="status-row">
           <span class="stat-item">净值 <b>{{ fmtMoney(status.equity) }}</b></span>
+          <span class="stat-item" title="美东交易日，当前净值减前一日权益，含浮动盈亏；盘前沿用原口径显示0，断线或数据未知显示—">当日盈亏 <b :class="pnlClass(status.connected ? status.daily_pnl : null)">{{ fmtDailyPnl(status.connected ? status.daily_pnl : null) }}</b></span>
           <span class="stat-item">风险 <b :class="totalRiskClass">${{ fmtMoney(status.total_risk_usd) }}/{{ fmtMoney(status.max_total_risk_usd) }}</b></span>
           <span class="stat-item" title="保本后剩余风险归零，多空各自计算">多 / 空风险 <b>${{ fmtMoney(status.long_risk_usd) }} / ${{ fmtMoney(status.short_risk_usd) }}</b><small> 各限 ${{ fmtMoney(status.max_direction_risk_usd) }}</small></span>
           <span class="stat-item">仓位 <b>{{ status.total_position_pct == null ? '—' : status.total_position_pct + '%' }}</b></span>
@@ -225,7 +226,7 @@
     <main class="layout">
       <div class="workspace">
       <!-- 宫格下单台（悬浮可折叠：开关在左上角 logo 旁，展开时悬浮于内容上方） -->
-      <div v-if="!deckCollapsed" class="deck">
+      <div v-if="!manualEntryPaused && !deckCollapsed" class="deck">
         <section class="grid deck-grid">
         <div v-for="(slot, i) in slotRows" :key="i" class="tile" :class="slot.side === 'long' ? 'tile-long' : (slot.side === 'short' ? 'tile-short' : '')">
           <!-- Quote显示独立于已收盘K线，不拿K线收盘冒充最新成交价。 -->
@@ -335,7 +336,7 @@
         <div class="execution-toolbar" v-show="!workspaceExpanded">
           <div class="execution-start">
             <el-select class="execution-model" v-model="autoModel" size="small" :disabled="demoMode" aria-label="Pine策略模型">
-              <el-option v-for="model in autoModels" :key="model.id" :label="model.name" :value="model.id"></el-option>
+              <el-option v-for="model in liveAutoModels" :key="model.id" :label="model.name" :value="model.id"></el-option>
             </el-select>
             <el-input class="execution-instance" v-model="autoInstanceId" size="small" placeholder="实例标识" :disabled="demoMode" aria-label="执行实例标识" title="执行实例标识"></el-input>
             <el-input class="execution-symbols" v-model="autoSymbols" size="small" placeholder="标的，如 NVDA（最多5组）" aria-label="执行标的"></el-input>
@@ -443,7 +444,7 @@
               <research-review-panel :active="bottomTab === 'review'"></research-review-panel>
             </el-tab-pane>
             <el-tab-pane class="workspace-pane pane-rhythm" v-if="workspaceGroup === 'execution'" label="候选与订单" name="rhythm" lazy>
-              <market-rhythm ref="rhythmPanel" :active="bottomTab === 'rhythm'" :opening-entry-enabled="status.opening_15m_entry_enabled===true" :market="market" :td-snapshot="confirmedTd" :direction-snapshot="confirmedVwap" :now="now" :lots="lots" :positions-ready="lotsReady" :trader="traderName" :tv-sync-status="tvGridStatus+' · '+tvMarkerStatus" :ranking-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" :data-admission-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" @select="selectRhythmStock" @manage="manageRhythmPosition" @grid="syncRhythmGrid" @open="openRhythmTrade" @frame="rhythmFrame=$event" @ema9-watch="setEma9TouchWatch">
+              <market-rhythm ref="rhythmPanel" :active="bottomTab === 'rhythm'" :manual-entry-paused="manualEntryPaused" :opening-entry-enabled="status.opening_15m_entry_enabled===true" :market="market" :td-snapshot="confirmedTd" :direction-snapshot="confirmedVwap" :now="now" :lots="lots" :positions-ready="lotsReady" :trader="traderName" :tv-sync-status="tvGridStatus+' · '+tvMarkerStatus" :ranking-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" :data-admission-snapshot-id="entryCandidates.ranking_snapshot?.id || ''" @select="selectRhythmStock" @manage="manageRhythmPosition" @grid="syncRhythmGrid" @open="openRhythmTrade" @frame="rhythmFrame=$event" @ema9-watch="setEma9TouchWatch">
               <template #protection-controls>
                 <div class="candidate-protection-toolbar" aria-label="持仓退出与保护设置">
                   <div class="intelligent-exit-control">
@@ -605,7 +606,7 @@
                               <span v-if="ev.retested" class="retested">已回踩</span>
                               <span v-else :class="ev.state">{{ fvgStateText(ev.state) }}</span>
                               <button v-if="fvgCanChase(ev)" class="fvg-chase-btn" :class="side"
-                                      :disabled="placing"
+                                      :disabled="manualEntryPaused || placing"
                                       title="现价贴近缺口边缘，按市价追价" @click.stop="chaseFvg(ev)">追</button>
                             </div>
                           </div>
@@ -1028,7 +1029,7 @@
                     <div class="opening-vwap-levels">外沿 {{ row.edge.toFixed(2) }} · ST 止损 {{ row.stop?.toFixed(2) ?? '—' }}</div>
                     <div class="opening-vwap-status" :class="row.direction === 1 ? 'pnl-pos' : 'pnl-neg'">位置 {{ row.position > 0 ? '+' : '' }}{{ row.position.toFixed(2) }}σ · 速度 {{ row.speed > 0 ? '+' : '' }}{{ row.speed.toFixed(2) }}</div>
                     <el-button size="small" type="primary"
-                               :disabled="demoMode || autoBusy || row.active || !row.ready || status.market_stale"
+                               :disabled="manualEntryPaused || demoMode || autoBusy || row.active || !row.ready || status.market_stale"
                                @click="startAuto({symbols: [row.symbol], strategy: 'vwap_outer_pullback', instance_id: 'default', direction: row.direction})">
                       {{ row.active ? '已启动' : row.ready ? '启动策略' : '止损位置无效' }}
                     </el-button>
@@ -1072,7 +1073,7 @@
                     <el-button v-if="row.can_cancel" size="small" :loading="!!openingVwapBusy[row.id]"
                                :disabled="demoMode" @click="prepareOpeningVwap(row, true)">撤销预约</el-button>
                     <el-button v-else size="small" type="primary" :loading="!!openingVwapBusy[row.id]"
-                               :disabled="demoMode || row.status !== 'preview' || status.market_stale"
+                               :disabled="manualEntryPaused || demoMode || row.status !== 'preview' || status.market_stale"
                                @click="prepareOpeningVwap(row)">启动策略</el-button>
                   </article>
                 </div>
@@ -1844,7 +1845,7 @@
                 <span>五分钟实时EMA9 {{ fmt2(row.ema9) }}</span>
                 <span>触线观察价 {{ fmt2(row.price) }}</span>
                 <span class="muted">{{ hmET(row.observed_at) }} · {{ now >= row.time + 300 ? '已结束' : '本根五分钟有效' }}</span>
-                <el-button size="small" type="primary" :disabled="placing || now >= row.time + 300 || demoMode" @click="openEma9TouchEntry(row)">{{ now >= row.time + 300 ? '已过期' : 'EMA9限价单' }}</el-button>
+                <el-button size="small" type="primary" :disabled="manualEntryPaused || placing || now >= row.time + 300 || demoMode" @click="openEma9TouchEntry(row)">{{ manualEntryPaused ? '手动开仓已暂停' : now >= row.time + 300 ? '已过期' : 'EMA9限价单' }}</el-button>
               </article>
             </template>
           </div>
@@ -1948,8 +1949,8 @@
   <script src="https://unpkg.com/element-plus@2.9.1/dist/index.full.min.js"></script>
   <script src="/static/range-distribution.js?v=13"></script>
   <script src="/static/vwap-distribution.js?v=vwap-display-grace"></script>
-<script src="/static/market-rhythm.js?v=ema9-touch-alert-v1"></script>
+<script src="/static/market-rhythm.js?v=ema8-entry-ui-v2"></script>
   <script src="/static/research-review.js?v=ranking-recovery-v1"></script>
-  <script src="/static/app.js?v=symbol-close-v1"></script>
+  <script src="/static/app.js?v=ema8-entry-ui-voice-v2"></script>
 </body>
 </html>

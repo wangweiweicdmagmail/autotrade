@@ -26,7 +26,7 @@ class TradingService:
         self.context = context
         self._symbol_close_locks = {}
 
-    def _rhythm_entry_plan(self, symbol, data, now, stop_mode='atr_2', *, ranking='trend', view='mixed', limit_level=None, sort='position', selected_side=None, ema9_limit=False):
+    def _rhythm_entry_plan(self, symbol, data, now, stop_mode='atr_1', *, ranking='trend', view='mixed', limit_level=None, sort='position', selected_side=None, ema9_limit=False):
         """Manual entry intent, using the same closed-minute perception as the panel."""
         stamp = now.timestamp()
         if ema9_limit:

@@ -34,16 +34,16 @@ test('only matching panes pulse and repeated identical events preserve the same 
  assert.match(f.document.head.children[0].textContent,/2?prefers-reduced-motion/);
  assert.equal(root.style.border,'2px solid #ffd43b');
  assert.equal(root.children[0].style.background,'#ffd43b');
- assert.equal(root.children[0].style.animation,'autotradeEma9SignalPulse 1.2s steps(1,end) infinite');
- assert.match(f.document.head.children[0].textContent,/50%\{opacity:.25\}/);
+ assert.equal(root.children[0].style.animation,'autotradeEma9SignalPulse 6s ease-in-out infinite');
+ assert.match(f.document.head.children[0].textContent,/50%\{opacity:.06\}/);
  f.apply([]);assert.equal(f.document.body.children.length,0);assert.equal(f.intervals.size,0);
 });
-test('an already open pane replaces the old blue renderer once, then preserves the yellow animation',()=>{
+test('an already open pane replaces the old fast renderer once, then preserves the gentle yellow animation',()=>{
  const f=fixture();f.apply([signal()]);const oldRoot=f.document.body.children[0],oldManager=f.window.__autotradeSignalHighlights;
- oldManager.renderRevision=3;
+ oldManager.renderRevision=4;
  f.apply([signal()]);const root=f.document.body.children[0];
  assert.notEqual(f.window.__autotradeSignalHighlights,oldManager);
- assert.equal(f.window.__autotradeSignalHighlights.renderRevision,4);
+ assert.equal(f.window.__autotradeSignalHighlights.renderRevision,5);
  assert.notEqual(root,oldRoot);assert(!oldRoot.isConnected);
  assert.equal(f.document.body.children.length,1);assert.equal(f.document.head.children.length,1);
  assert.equal(root.children[0].style.background,'#ffd43b');

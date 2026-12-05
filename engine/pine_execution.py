@@ -52,6 +52,7 @@ class ExecutionInstance:
     entry_risks: Dict[str, float] = field(default_factory=dict)
     entry_indices: Dict[str, int] = field(default_factory=dict)
     fill_versions: Dict[str, list] = field(default_factory=dict)
+    entry_notifications: Dict[str, dict] = field(default_factory=dict)
     mfe_since: float = 0.0
     exit_requested_reason: str = ""
     recovery_block_reason: str = ""
@@ -184,6 +185,51 @@ class PineExecutionEngine:
     def _persist(self, inst: ExecutionInstance) -> None:
         if hasattr(self._broker, "save_pyramid_state"):
             self._broker.save_pyramid_state(inst.group_id, asdict(inst))
+
+    def _watch_entry_result(self, inst, lot):
+        inst.entry_notifications.setdefault(lot.lot_id, {
+            'status': 'pending', 'entry_order_id': getattr(lot, 'entry_order_id', None),
+            'entry_index': inst.entry_indices.get(lot.lot_id, inst.entries),
+        })
+
+    def _announce_entry_results(self, inst):
+        # Older snapshots only recorded pending_lot_id. Preserve that intent,
+        # including a terminal lot no longer present in the open-lot listing.
+        pending = self._broker.get(inst.pending_lot_id) if inst.pending_lot_id else None
+        if pending is not None:
+            self._watch_entry_result(inst, pending)
+        for lot_id, receipt in inst.entry_notifications.items():
+            if receipt.get('status') != 'pending':
+                continue
+            lot = self._broker.get(lot_id)
+            if lot is None:
+                continue
+            meta = getattr(lot, 'signal_snapshot', None) or getattr(lot, 'meta', {})
+            if (meta.get('group_id') != inst.group_id or meta.get('strategy_id') != self.model.strategy_id
+                    or meta.get('strategy_instance_id', 'default') != self.instance_id):
+                continue
+            order_id = getattr(lot, 'entry_order_id', None)
+            if receipt.get('entry_order_id') is not None and order_id != receipt['entry_order_id']:
+                continue
+            qty = int(getattr(lot, 'entry_cumulative_qty', 0) or getattr(lot, 'filled_qty', 0))
+            avg = getattr(lot, 'avg_fill', 0)
+            if qty > 0 and avg > 0:
+                event, status = 'pyramid_entry_filled', 'filled'
+                payload = {'qty': qty, 'entry_px': avg, 'entries': receipt.get('entry_index', inst.entries)}
+            elif lot.state in _TERMINAL and not qty and not avg:
+                event, status = 'pyramid_entry_ended', 'ended'
+                payload = {'entry_state': lot.state, 'reason': getattr(lot, 'note', '') or '订单已结束，未成交'}
+            else:
+                continue
+            self._emit(event, symbol=inst.symbol, side=lot.side, group_id=inst.group_id,
+                       lot_id=lot_id, notice_id=f'entry-result:{lot_id}:{status}', **payload)
+            receipt.update(status=status, entry_order_id=order_id)
+            self._persist(inst)
+
+    def publish_entry_results(self):
+        """Result facts do not require a new executable market observation."""
+        for inst in self._instances.values():
+            self._announce_entry_results(inst)
 
     def _second_lot(self, inst: ExecutionInstance):
         lot_id = next((k for k in inst.lot_ids if inst.entry_indices.get(k) == 2), None)
@@ -512,6 +558,21 @@ class PineExecutionEngine:
             if hasattr(self._broker, "pyramid_states")
             else {}
         )
+        # A previously uncertain entry may already be terminal at restart.
+        # Publish only explicitly watched results; never reopen historical lots.
+        live_groups = {inst.group_id for inst in self._instances.values()}
+        for group_id, snapshot in saved.items():
+            receipts = snapshot.get('entry_notifications', {})
+            if (group_id in live_groups or snapshot.get('group_id') != group_id
+                    or snapshot.get('strategy_id', 'ema9_pyramid') != self.model.strategy_id
+                    or snapshot.get('strategy_instance_id', 'default') != self.instance_id
+                    or not ((snapshot.get('pending_lot_id') and snapshot['pending_lot_id'] not in receipts)
+                        or any(r.get('status') == 'pending' for r in receipts.values()))):
+                continue
+            allowed = {f.name for f in fields(ExecutionInstance)}
+            pending_inst = ExecutionInstance(**{k: v for k, v in snapshot.items() if k in allowed})
+            self._announce_entry_results(pending_inst)
+            saved[group_id] = asdict(pending_inst)
         grouped = {}
         for lot in lots:
             meta = lot.get("signal_snapshot") or {}
@@ -641,6 +702,7 @@ class PineExecutionEngine:
         return adopted
 
     async def _refresh(self, inst: ExecutionInstance) -> None:
+        self._announce_entry_results(inst)
         if inst.state == DONE and not inst.lot_ids:
             return
         previous_avg = inst.avg_cost
@@ -671,17 +733,6 @@ class PineExecutionEngine:
             kept.append(lot_id)
             if lot.state == ACTIVE and inst.pending_lot_id == lot_id:
                 inst.pending_lot_id = None
-                self._emit(
-                    "pyramid_entry_filled",
-                    symbol=inst.symbol,
-                    side=inst.side,
-                    qty=int(getattr(lot, "filled_qty", 0) or getattr(lot, "qty", 0)),
-                    entry_px=(
-                        getattr(lot, "avg_fill", 0) or getattr(lot, "entry_px", 0)
-                    ),
-                    entries=inst.entries,
-                    lot_id=lot_id,
-                )
         inst.lot_ids = kept
         qty = 0
         cost = 0.0
@@ -1048,29 +1099,26 @@ class PineExecutionEngine:
                 signal('ignored',str(error))
             return
         except Exception as e:
+            # The broker adapter may have persisted the intent before timing
+            # out. Track that exact lot so later fills/rejections are announced;
+            # never resubmit or attach another group's order.
+            find = getattr(self._broker, 'find_entry_lot', None)
+            try:
+                uncertain = find(inst.symbol, self.model.strategy_id, self.instance_id,
+                                 inst.group_id, inst.entries + 1) if find else None
+            except Exception:
+                logger.exception('无法核对原入场意图 %s %s', inst.symbol, inst.group_id)
+                uncertain = None
+            if uncertain is not None and (uncertain.state in _OPEN or (
+                    getattr(uncertain, 'entry_cumulative_qty', 0) > 0 and getattr(uncertain, 'avg_fill', 0) > 0)):
+                self._track_submitted_entry(inst, uncertain, side, risk_dist, order_stop, budget, before_qty)
             logger.warning("金字塔下单失败 %s: %s", inst.symbol, e)
             signal("order_failed", str(e))
-            self._emit("pyramid_order_failed", symbol=inst.symbol, error=str(e))
+            self._emit("pyramid_order_failed", symbol=inst.symbol, side=side,
+                       group_id=inst.group_id, error=str(e))
             return
-        if not before_qty:
-            inst.side = side
-            inst.source = "auto"
-            inst.initial_r = risk_dist
-            inst.stop_px = round(order_stop, 2)
-            inst.max_notional = 0.0
-        inst.entries += 1
-        inst.entry_risks[lot.lot_id] = risk_dist
-        inst.entry_indices[lot.lot_id] = inst.entries
-        inst.pending_lot_id = lot.lot_id
-        inst.lot_ids.append(lot.lot_id)
-        inst.state = PENDING
+        self._track_submitted_entry(inst, lot, side, risk_dist, order_stop, budget, before_qty)
         qty = lot.qty
-        effective_budget = (getattr(lot,'signal_snapshot',{}) or {}).get('risk_allocation',{}).get('allocated_budget_usd',budget)
-        inst.last_order_budget = effective_budget
-        inst.last_order_risk = round(qty * risk_dist, 2)
-        inst.last_order_qty = qty
-        inst.last_order_stop = order_stop
-        self._persist(inst)
         after_qty = before_qty + qty
         after_avg = (
             (before_avg * before_qty + plan.reference_price * qty) / after_qty if after_qty else plan.reference_price
@@ -1090,6 +1138,7 @@ class PineExecutionEngine:
         self._emit(
             "pyramid_order_placed",
             symbol=inst.symbol,
+            submission_pending=bool(getattr(lot, 'entry_submission_pending', False)),
             side=side,
             qty=qty,
             entry_px=ema,
@@ -1109,6 +1158,30 @@ class PineExecutionEngine:
             inst.close_attempt_at = 0
             reason = inst.exit_requested_reason or ("superseded_group" if superseded else "manual_stop")
             await self._stop_close(inst, entry_px, reason)
+
+    def _track_submitted_entry(self, inst, lot, side, risk_dist, order_stop, budget, before_qty):
+        if lot.lot_id in inst.lot_ids:
+            return
+        if not before_qty:
+            inst.side = side
+            inst.source = "auto"
+            inst.initial_r = risk_dist
+            inst.stop_px = round(order_stop, 2)
+            inst.max_notional = 0.0
+        inst.entries += 1
+        inst.entry_risks[lot.lot_id] = risk_dist
+        inst.entry_indices[lot.lot_id] = inst.entries
+        inst.pending_lot_id = lot.lot_id
+        inst.lot_ids.append(lot.lot_id)
+        self._watch_entry_result(inst, lot)
+        inst.state = PENDING
+        qty = lot.qty
+        effective_budget = (getattr(lot,'signal_snapshot',{}) or {}).get('risk_allocation',{}).get('allocated_budget_usd',budget)
+        inst.last_order_budget = effective_budget
+        inst.last_order_risk = round(qty * risk_dist, 2)
+        inst.last_order_qty = qty
+        inst.last_order_stop = order_stop
+        self._persist(inst)
 
     async def on_observation(
         self, observation: PriceObservation, output, now_hm: int, *, entry_block_reason=""

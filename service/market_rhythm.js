@@ -33,7 +33,7 @@ function calculateSeries(symbol, bars, now, daily=[],{marketSession=STOCK_SESSIO
     .map(b => [b.time, b])).values()].sort((a,b) => a.time-b.time);
   let day,calculationDay, ema, weight=0, mean=0, m2=0, positive=0, opened=false,calculationReady=false,
     calculationInvalid=false,last, warmup=0, priorCount=0;
-  let points=[], events=[], episode=null, number=0, previous=null, gap=null;
+  let points=[], emaVwapPoints=[], events=[], episode=null, number=0, previous=null, gap=null;
   let displayPhase=null;
   // Confirmed TD for coloring and shared entry admission, aligned with indicators/td-price-line.pine defaults.
   // Carry the close history and count across daily VWAP resets.
@@ -44,7 +44,7 @@ function calculateSeries(symbol, bars, now, daily=[],{marketSession=STOCK_SESSIO
     const anchor=beta?anchors.findLast(d=>d.time<=bar.time):null;
     const key=beta?(anchor?.time??'missing_anchor'):s.day;
     if (key !== calculationDay) {
-      calculationDay=key;weight=mean=m2=positive=0;calculationInvalid=false;
+      calculationDay=key;weight=mean=m2=positive=0;calculationInvalid=false;emaVwapPoints=[];
       calculationReady=beta?!!(anchor&&(bar.time===anchor.time||input[0].time<anchor.time))
         :hasSessionPrefix(input[0]?.time,bar.time,marketSession);
     }
@@ -109,6 +109,7 @@ function calculateSeries(symbol, bars, now, daily=[],{marketSession=STOCK_SESSIO
     const pointPhase=gap?'data_gap':z==null?'warming':!episode?'waiting':z===0?'touch_vwap':
       episode.points.length<3?'new_breakout':episode.direction*z>1?'outside_progress':'pullback_inside';
     points.push([point.time,...['ema3','vwap','sigma','open','high','low','close','z'].map(k=>round(point[k])),pointPhase,episode?.direction||0]);
+    if(!beta)emaVwapPoints.push(points.at(-1));
     tdCounts.push([point.time,tdCount]);
   }
   let metrics=null;
@@ -123,7 +124,7 @@ function calculateSeries(symbol, bars, now, daily=[],{marketSession=STOCK_SESSIO
       maximum_drawdown_sigma:episode.drawdown/p.sigma,drawdown_quality:1/(1+episode.drawdown/p.sigma),
       z:p.z,phase:points.at(-1)[9]};
   }
-  return {symbol,day,ranking_phase:displayPhase,points,events:beta?events:events.slice(-48),metrics,warmup,
+  return {symbol,day,ranking_phase:displayPhase,points,...(!beta?{ema_vwap_points:emaVwapPoints}:{}),events:beta?events:events.slice(-48),metrics,warmup,
     td:{version:1,comparison_bars:4,trend_threshold:3,counts:tdCounts},
     issue:gap,last_closed:points.at(-1)?.[0]??null};
 }
@@ -254,7 +255,7 @@ function buildFrame(series, symbols, now, fiveMinute={}, {marketSession=STOCK_SE
     const rows=[],waiting=[];
     for(const symbol of cohort.eligible){
       const history=ema9Five[symbol],row=scored.find(r=>r.symbol===symbol);
-      const facts=history?.session===marketSession?scoreEmaVwap(row,history,asOf):{ready:false,reason:'ema9_pinets_pending'};
+      const facts=history?.session===marketSession?scoreEmaVwap(row?{...row,points:row.ema_vwap_points??row.points}:row,history,asOf):{ready:false,reason:'ema9_pinets_pending'};
       if(facts.ready){rows.push({symbol,...facts});emaFacts[symbol]=facts;}
       else waiting.push({symbol,reason:facts.reason});
     }
